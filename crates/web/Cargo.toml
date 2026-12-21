@@ -1,0 +1,66 @@
+[package]
+name = "rustbook-web"
+description = "RustBook browser app, compiled to WebAssembly."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rustbook-core = { workspace = true }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+getrandom = { version = "0.2", features = ["js"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+  "AbortController",
+  "AbortSignal",
+  "AddEventListenerOptions",
+  "Blob",
+  "Clipboard",
+  "CloseEvent",
+  "Document",
+  "DomStringMap",
+  "DomTokenList",
+  "Element",
+  "ErrorEvent",
+  "Event",
+  "EventSource",
+  "EventTarget",
+  "FocusEvent",
+  "History",
+  "HtmlDocument",
+  "HtmlElement",
+  "HtmlInputElement",
+  "HtmlTextAreaElement",
+  "KeyboardEvent",
+  "Location",
+  "MessageEvent",
+  "Navigator",
+  "Node",
+  "NodeList",
+  "Request",
+  "RequestCache",
+  "RequestInit",
+  "RequestMode",
+  "Response",
+  "ServiceWorkerContainer",
+  "Storage",
+  "Text",
+  "UiEvent",
+  "Url",
+  "UrlSearchParams",
+  "VisibilityState",
+  "Window",
+  "Worker",
+  "Headers",
+]

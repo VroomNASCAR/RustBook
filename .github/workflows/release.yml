@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+            bin_ext: .exe
+            archive: zip
+          - os: macos-15
+            name: macos-arm64
+            bin_ext: ""
+            archive: tar.gz
+          - os: macos-15-intel
+            name: macos-x64
+            bin_ext: ""
+            archive: tar.gz
+          - os: ubuntu-latest
+            name: linux-x64
+            bin_ext: ""
+            archive: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+
+      - name: Build web app
+        shell: bash
+        run: bash scripts/build-web.sh
+
+      - name: Build native binaries
+        run: cargo build --release -p rustbook-server -p rustbook-share
+
+      - name: Stage files
+        shell: bash
+        run: |
+          set -eu
+          folder="dist/rustbook-${{ matrix.name }}"
+          mkdir -p "$folder"
+          cp "target/release/rustbook-server${{ matrix.bin_ext }}" "$folder/"
+          cp "target/release/rustbook-share${{ matrix.bin_ext }}" "$folder/"
+          cp -R public assets "$folder/"
+          cp README.md LICENSE "$folder/"
+
+      - name: Package (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $folder = "rustbook-${{ matrix.name }}"
+          Compress-Archive -Path "dist/$folder" -DestinationPath "dist/$folder.zip"
+
+      - name: Package (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: tar -czf "dist/rustbook-${{ matrix.name }}.tar.gz" -C dist "rustbook-${{ matrix.name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustbook-${{ matrix.name }}
+          path: dist/rustbook-${{ matrix.name }}.${{ matrix.archive }}
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          ls -lh dist
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+              --title "RustBook $TAG" --generate-notes
+          fi

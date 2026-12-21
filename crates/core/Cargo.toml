@@ -1,0 +1,19 @@
+[package]
+name = "rustbook-core"
+description = "RustBook data model, operations, validation and seeding."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+time = { version = "0.3", features = ["parsing", "formatting", "macros"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { version = "1", features = ["v4", "js"] }
+getrandom = { version = "0.2", features = ["js"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rand = "0.8"
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"

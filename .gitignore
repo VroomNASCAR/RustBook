@@ -1,0 +1,6 @@
+/target/
+/public/pkg/
+data/
+.env
+.DS_Store
+*.log
