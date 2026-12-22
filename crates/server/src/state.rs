@@ -51,6 +51,13 @@ impl ServerOptions {
                 return cwd;
             }
         }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if dir.join("public").is_dir() {
+                    return dir.to_path_buf();
+                }
+            }
+        }
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 }

@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustbook_server::{RustBookServer, ServerOptions};
+
+mod update;
+use update::UpdateOutcome;
 use serde_json::Value;
 use tokio::net::lookup_host;
 use tokio::time::sleep;
@@ -139,6 +142,15 @@ async fn main() {
     let host = env_or("HOST", "127.0.0.1");
     let ngrok_domain = env_or("NGROK_DOMAIN", "");
     let ngrok_api = format!("http://127.0.0.1:{}/api/tunnels", env_or("NGROK_API_PORT", "4040"));
+    let already_running = server_is_up(&port).await;
+
+    if !already_running {
+        match update::maybe_update(&root).await {
+            Ok(UpdateOutcome::Continue) => {}
+            Ok(UpdateOutcome::Restarting) => return,
+            Err(error) => eprintln!("Skipping update check: {error}"),
+        }
+    }
 
     if !web_assets_built(&root) && !build_web_assets(&root) {
         eprintln!("The RustBook web app is not built. Set up the WebAssembly tools, then run ./scripts/build-web.sh:");
@@ -148,7 +160,7 @@ async fn main() {
     }
 
     let mut server_handle = None;
-    if server_is_up(&port).await {
+    if already_running {
         println!("RustBook is already running on port {port}.");
     } else {
         let mut options = ServerOptions::for_root(&root);

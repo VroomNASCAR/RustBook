@@ -47,6 +47,25 @@ On macOS, if Gatekeeper blocks a downloaded binary, allow it with
 `xattr -dr com.apple.quarantine rustbook-share rustbook-server` (or run it from a folder you built
 yourself). On Windows, SmartScreen may ask you to confirm running an app downloaded from the internet.
 
+## Update RustBook
+
+Every time `rustbook-share` starts, it checks GitHub for a newer version and, if one is available,
+asks in the terminal:
+
+```
+RustBook v2.1.0 is available (you have v2.0.0). Update now? [Y/N]:
+```
+
+Type **Y** to download and apply the update — RustBook restarts itself when it is ready. Type **N**
+to keep the current version and start normally; it asks again on the next start. Your notes in
+`data/` and your `.env` settings are left untouched.
+
+- **Prebuilt installs** download the release archive for this platform and replace the program files
+  in place.
+- **Git checkouts** compare with GitHub `main`; **Y** runs `git pull --ff-only`, rebuilds the web app
+  and binaries, then restarts.
+- Set `RUSTBOOK_SKIP_UPDATE_CHECK=1` in the environment to skip the check.
+
 ## Run from source
 
 You need [Rust](https://rustup.rs) (stable), the WebAssembly target, the
