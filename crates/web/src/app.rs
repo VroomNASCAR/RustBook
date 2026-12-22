@@ -1198,13 +1198,11 @@ impl AppState {
         if self.editor.note_id.is_none() {
             return None;
         }
-        if !self.editor.rich {
-            return Some(Sel::Range { block: 0, start: 0, end: 0 });
+        let fallback = Some(Sel::Range { block: 0, start: 0, end: 0 });
+        if !self.editor.rich || richtext::root().is_none() {
+            return fallback;
         }
-        if richtext::root().is_none() {
-            return None;
-        }
-        richtext::read_sel(&self.editor.blocks)
+        richtext::read_sel(&self.editor.blocks).or(fallback)
     }
 
     /// The blocks the format bar describes (a plain note is shown as blocks too).
@@ -1949,7 +1947,10 @@ fn on_click(event: Event) {
         cell_menu_close();
         fmt_hide();
         check_panel_close();
-        bubble_hide();
+        // Keep the selection bubble visible after the mouseup/click that
+        // finished highlighting text; refresh_bars hides it once the
+        // selection is actually collapsed.
+        refresh_bars();
     }
     let Some(el) = target.closest("[data-action]").ok().flatten() else {
         return;
@@ -2273,7 +2274,14 @@ fn refresh_bars() {
                 let block = blocks.get(sel.anchor_block().min(blocks.len().saturating_sub(1))).cloned();
                 if let Some(block) = block {
                     let marks = if app.editor.rich { editor::selection_marks(&app.editor.marks, &blocks, &sel) } else { Marks::default() };
-                    dom::set_html(&bar, &format_bar_html(&block, &marks));
+                    let html = format_bar_html(&block, &marks);
+                    // Only touch the DOM when something actually changed: the
+                    // bar is rebuilt on every selection change, and replacing
+                    // it during mouseup detaches the button under the pointer
+                    // before its click event fires.
+                    if bar.inner_html() != html {
+                        dom::set_html(&bar, &html);
+                    }
                 }
             }
         }
@@ -2561,7 +2569,9 @@ fn fmt_show_in(app: &mut AppState, from_button: bool) {
     let _ = bar.set_attribute("data-pinned", if from_button { "1" } else { "0" });
     dom::set_html(&bar, &format_bar_html(&block, &marks));
     position_format_bar(&bar, from_button);
-    bubble_hide();
+    if from_button {
+        bubble_hide();
+    }
     check_panel_close();
     DOCK_DIRTY.with(|d| d.set(true));
 }
@@ -2936,7 +2946,12 @@ fn register_listeners() {
     keydown.forget();
 
     forget_listener(document_target, "selectionchange", |_| on_selection_change());
-    forget_listener(document_target, "mouseup", |_| refresh_bars());
+    forget_listener(document_target, "mouseup", |_| {
+        // Defer until after the browser dispatches the click event. Rebuilding
+        // a bar's contents during mouseup detaches the button under the
+        // pointer, so the click never reaches it (e.g. Aa or format buttons).
+        dom::set_timeout_once(refresh_bars, 0);
+    });
     forget_listener(window_target, "resize", |_event: Event| {
         with_app(|app| {
             if fmt_is_open() {
