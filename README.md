@@ -9,6 +9,12 @@ A shared notepad for quick project notes, synced across iPhone, Mac, and Windows
 It is deliberately small: a list of notes on the left, a plain-text title and body on the right,
 autosave, copy, and a private link you can open on your other devices. No accounts, no tags, no dashboards.
 
+The note editor also has a light formatting toolbar (the pill at the bottom): an **Aa** menu for
+titles, headings, lists, quotes and monospaced text, a checklist, tables, and a selection bubble for
+bold, italic and underline. Markdown-style shortcuts work while typing (`# `, `- `, `1. `, `> `,
+`[ ] `, ```` ``` ````), and every formatted note still stores plain title and body text so it stays
+readable everywhere.
+
 Everything is written in Rust: the server, the shared sync rules, the browser app (compiled to
 WebAssembly), and the sharing script.
 

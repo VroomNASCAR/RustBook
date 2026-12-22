@@ -8,10 +8,11 @@
 pub mod migrate;
 pub mod model;
 pub mod ops;
+pub mod rich;
 pub mod seed;
 pub mod time;
 pub mod validate;
 
-pub use model::{Note, Space};
+pub use model::{Block, HeadingLevel, Note, Space};
 pub use ops::{apply_op, apply_ops, is_id, Limits, Op, LIMITS};
 pub use validate::{normalize_ops, HttpError};

@@ -79,6 +79,7 @@ pub fn create_seed_space() -> Space {
                 body: "This is your shared notepad.\n\nNew note → write → it saves automatically.\n\nOpen the link on your iPhone, Mac, or Windows PC and it stays in sync.".into(),
                 created_at: ago(2 * HOUR),
                 updated_at: ago(2 * HOUR),
+                blocks: None,
             },
             Note {
                 id: new_note_id(),
@@ -86,6 +87,7 @@ pub fn create_seed_space() -> Space {
                 body: "• A tiny reading app\n• Something for the garden\n• A better grocery list\n".into(),
                 created_at: ago(30 * MINUTE),
                 updated_at: ago(30 * MINUTE),
+                blocks: None,
             },
         ],
         created_at: at.clone(),

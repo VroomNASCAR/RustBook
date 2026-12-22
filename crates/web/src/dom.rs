@@ -252,3 +252,14 @@ pub fn is_abort_error(error: &JsValue) -> bool {
 pub fn encode_component(value: &str) -> String {
     js_sys::encode_uri_component(value).into()
 }
+
+/// Inline style of an element (elements styled here are always HTML elements;
+/// unknown ones get a throwaway declaration).
+pub fn style(el: &Element) -> web_sys::CssStyleDeclaration {
+    match el.dyn_ref::<HtmlElement>() {
+        Some(html) => html.style(),
+        None => document().body().map(|b| b.style()).expect("a body"),
+    }
+}
+
+

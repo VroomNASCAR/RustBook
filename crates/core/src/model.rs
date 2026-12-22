@@ -7,6 +7,8 @@ use serde_json::{Map, Value};
 #[serde(rename_all = "camelCase")]
 pub struct Note {
     pub id: String,
+    /// Plain-text title and body, kept for older clients and exports. They are
+    /// derived from `blocks` while a note is rich (see [`crate::rich`]).
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -15,6 +17,69 @@ pub struct Note {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub updated_at: String,
+    /// The rich document. Absent on plain-text notes, in which case the title
+    /// and body above are the whole note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<Block>>,
+}
+
+impl Note {
+    /// A plain-text note with no rich blocks.
+    pub fn plain(id: impl Into<String>, title: impl Into<String>, body: impl Into<String>) -> Self {
+        Note { id: id.into(), title: title.into(), body: body.into(), created_at: String::new(), updated_at: String::new(), blocks: None }
+    }
+}
+
+/// A rich-text block. Line breaks inside a block are stored as `\n`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Block {
+    Paragraph { #[serde(default)] text: String },
+    Heading { level: HeadingLevel, #[serde(default)] text: String },
+    /// One bullet item; `dashed` marks the dash-style list.
+    Bullet { #[serde(default)] text: String, #[serde(default)] dashed: bool },
+    /// One numbered item; `start` is its number.
+    Number { #[serde(default)] text: String, #[serde(default = "one")] start: u32 },
+    Quote { #[serde(default)] text: String },
+    Code { #[serde(default)] text: String },
+    /// A divider where the writing caret currently sits.
+    Insert { #[serde(default)] text: String },
+    /// A `rows × cols` table stored row-major.
+    Table { rows: u32, cols: u32, #[serde(default)] cells: Vec<String> },
+    /// A task-list item; `done` marks it checked.
+    Todo { #[serde(default)] text: String, #[serde(default)] done: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeadingLevel {
+    H1,
+    H2,
+    H3,
+}
+
+fn one() -> u32 {
+    1
+}
+
+impl Block {
+    /// Human-readable label of the block type, e.g. "Title", "Bulleted list".
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Block::Paragraph { .. } => "Body",
+            Block::Heading { level: HeadingLevel::H1, .. } => "Title",
+            Block::Heading { level: HeadingLevel::H2, .. } => "Heading",
+            Block::Heading { level: HeadingLevel::H3, .. } => "Subheading",
+            Block::Bullet { dashed: true, .. } => "Dashed list",
+            Block::Bullet { dashed: false, .. } => "Bulleted list",
+            Block::Number { .. } => "Numbered list",
+            Block::Quote { .. } => "Block quote",
+            Block::Code { .. } => "Monostyled",
+            Block::Insert { .. } => "Block",
+            Block::Table { .. } => "Table",
+            Block::Todo { .. } => "Task",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

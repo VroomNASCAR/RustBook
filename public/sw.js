@@ -1,4 +1,4 @@
-const CACHE = 'rustbook-shell-v7';
+const CACHE = 'rustbook-shell-v8';
 const SHELL = [
   '/',
   '/index.html',

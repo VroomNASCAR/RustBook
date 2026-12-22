@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::model::{Note, Space};
+use crate::rich;
 use crate::time::{normalize, now_iso, parse_iso};
 
 #[derive(Clone, Copy, Debug)]
@@ -43,11 +44,15 @@ pub struct Patch {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// Rich blocks for the note. `Some(vec![])` clears formatting and turns the
+    /// note back into plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<Vec<crate::model::Block>>,
 }
 
 impl Patch {
     pub fn is_empty(&self) -> bool {
-        self.title.is_none() && self.body.is_none()
+        self.title.is_none() && self.body.is_none() && self.blocks.is_none()
     }
 }
 
@@ -72,6 +77,17 @@ fn value_text(value: Option<&Value>) -> String {
         Some(Value::Array(_)) => String::new(),
         Some(Value::Object(_)) => "[object Object]".to_string(),
     }
+}
+
+/// Leniently parse a `blocks` field: an array of recognizable blocks (an empty
+/// array clears formatting), or `None` when missing or malformed.
+fn blocks_value(value: Option<&Value>) -> Option<Vec<crate::model::Block>> {
+    let array = value?.as_array()?;
+    let mut blocks = Vec::with_capacity(array.len());
+    for item in array {
+        blocks.push(serde_json::from_value::<crate::model::Block>(item.clone()).ok()?);
+    }
+    Some(rich::normalize_blocks(blocks))
 }
 
 /// The timestamp an operation carries, falling back to `fallback` when it is
@@ -101,9 +117,10 @@ pub fn canonical_op(value: &Value, fallback_at: &str) -> Option<Value> {
                 Some(Value::String(raw)) if parse_iso(raw).is_some() => normalize(raw, &at),
                 _ => at.clone(),
             };
+            let blocks = blocks_value(note.get("blocks"));
             serde_json::to_value(Op::NoteCreate {
                 at,
-                note: Note { id: id.to_string(), title, body, created_at, updated_at: String::new() },
+                note: Note { id: id.to_string(), title, body, created_at, updated_at: String::new(), blocks },
             })
             .ok()
         }
@@ -119,6 +136,9 @@ pub fn canonical_op(value: &Value, fallback_at: &str) -> Option<Value> {
             }
             if let Some(body) = patch.get("body") {
                 clean.body = Some(value_text(Some(body)).chars().take(LIMITS.note).collect());
+            }
+            if let Some(blocks) = blocks_value(patch.get("blocks")) {
+                clean.blocks = Some(blocks);
             }
             if clean.is_empty() {
                 return None;
@@ -154,16 +174,16 @@ pub fn apply_op_at(space: &mut Space, op: &Value, now: &str) -> bool {
             if space.note(&note.id).is_some() {
                 return false;
             }
-            space.notes.insert(
-                0,
-                Note {
-                    id: note.id,
-                    title: note.title,
-                    body: note.body,
-                    created_at: if note.created_at.is_empty() { at.clone() } else { note.created_at },
-                    updated_at: at.clone(),
-                },
-            );
+            let mut created = Note {
+                id: note.id,
+                title: note.title,
+                body: note.body,
+                created_at: if note.created_at.is_empty() { at.clone() } else { note.created_at },
+                updated_at: at.clone(),
+                blocks: note.blocks,
+            };
+            rich::sync_plain_text(&mut created);
+            space.notes.insert(0, created);
             space.updated_at = at;
             true
         }
@@ -179,6 +199,19 @@ pub fn apply_op_at(space: &mut Space, op: &Value, now: &str) -> bool {
             }
             if let Some(body) = patch.body {
                 note.body = body;
+                // Plain-text edits (from an older client) replace rich blocks.
+                if patch.blocks.is_none() {
+                    note.blocks = None;
+                }
+            }
+            if let Some(mut blocks) = patch.blocks {
+                if blocks.is_empty() {
+                    note.blocks = None;
+                } else {
+                    blocks = rich::normalize_blocks(blocks);
+                    note.blocks = Some(blocks);
+                    rich::sync_plain_text(note);
+                }
             }
             note.updated_at = at.clone();
             space.updated_at = at;
@@ -252,6 +285,7 @@ mod tests {
             body: "start".into(),
             created_at: "2024-01-01T00:00:00.000Z".into(),
             updated_at: "2024-01-01T00:00:00.000Z".into(),
+            blocks: None,
         });
         apply_ops(&mut space, &[json!({ "type": "note.update", "noteId": "n_sharednote", "at": "2024-01-02T00:00:00.000Z", "patch": { "body": "from device one" } })]);
         apply_ops(&mut space, &[json!({ "type": "note.update", "noteId": "n_sharednote", "at": "2024-01-02T00:00:01.000Z", "patch": { "title": "B" } })]);
@@ -282,6 +316,38 @@ mod tests {
         assert_eq!(space.notes.len(), 1);
         assert_eq!(space.notes[0].id, "n_bbbbbb");
         assert_eq!(apply_ops(&mut space, &[json!({ "type": "note.delete", "noteId": "n_aaaaaa" })]), 0);
+    }
+
+    #[test]
+    fn rich_blocks_update_the_derived_plain_text() {
+        let mut space = space();
+        apply_ops(&mut space, &[json!({ "type": "note.create", "at": "2024-01-02T00:00:00Z", "note": { "id": "n_richnote", "title": "", "body": "old" } })]);
+        let update = json!({ "type": "note.update", "noteId": "n_richnote", "at": "2024-01-02T00:00:01Z", "patch": {
+            "blocks": [
+                { "type": "heading", "level": "h1", "text": "Trip" },
+                { "type": "paragraph", "text": "Packing" },
+                { "type": "todo", "text": "Passport", "done": true },
+            ]
+        } });
+        assert_eq!(apply_ops(&mut space, &[update]), 1);
+        let note = &space.notes[0];
+        assert_eq!(note.title, "Trip");
+        assert_eq!(note.body, "Packing\n\n☑ Passport");
+        assert_eq!(note.blocks.as_ref().map(Vec::len), Some(3));
+
+        // A plain-text edit from an older client takes over.
+        apply_ops(&mut space, &[json!({ "type": "note.update", "noteId": "n_richnote", "patch": { "body": "plain again" } })]);
+        assert_eq!(space.notes[0].body, "plain again");
+        assert!(space.notes[0].blocks.is_none());
+
+        // An empty block list also clears formatting without touching the text.
+        apply_ops(&mut space, &[json!({ "type": "note.update", "noteId": "n_richnote", "patch": { "blocks": [ { "type": "paragraph", "text": "x" } ] } })]);
+        apply_ops(&mut space, &[json!({ "type": "note.update", "noteId": "n_richnote", "patch": { "blocks": [] } })]);
+        assert!(space.notes[0].blocks.is_none());
+        assert_eq!(space.notes[0].title, "x");
+
+        // Malformed blocks are ignored rather than applied.
+        assert_eq!(apply_ops(&mut space, &[json!({ "type": "note.update", "noteId": "n_richnote", "patch": { "blocks": [{ "type": "bogus" }] } })]), 0);
     }
 
     #[test]

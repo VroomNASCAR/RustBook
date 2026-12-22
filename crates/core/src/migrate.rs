@@ -59,6 +59,7 @@ pub fn migrate_space(mut value: Value) -> Value {
                 body: lines.join("\n").trim().to_string(),
                 created_at: stamp("createdAt", &created_default),
                 updated_at: stamp("updatedAt", &updated_default),
+                blocks: None,
             }
         })
         .collect();

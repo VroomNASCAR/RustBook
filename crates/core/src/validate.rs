@@ -2,8 +2,9 @@
 
 use serde_json::{Map, Value};
 
-use crate::model::Note;
+use crate::model::{Block, Note};
 use crate::ops::{is_id, Op, Patch, LIMITS};
+use crate::rich;
 use crate::time::{format_iso, parse_iso};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +59,30 @@ fn optional_text(object: &Map<String, Value>, key: &str) -> Value {
     object.get(key).cloned().unwrap_or(Value::String(String::new()))
 }
 
+/// Validate a `blocks` field. Missing is `None`; `null` or an empty array
+/// clears formatting; anything else must be a well-formed block list.
+fn validate_blocks(value: Option<&Value>) -> Result<Option<Vec<Block>>, HttpError> {
+    let Some(value) = value else { return Ok(None) };
+    let Value::Array(items) = value else {
+        return Err(HttpError::bad_request("Note blocks must be a list."));
+    };
+    if items.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let cap = rich::MAX_BLOCKS.min(LIMITS.note / 5);
+    if items.len() > cap {
+        return Err(HttpError::bad_request(format!("Note has too many blocks (max {cap}).")));
+    }
+    let mut blocks = Vec::with_capacity(items.len());
+    for item in items {
+        let Ok(block) = serde_json::from_value::<Block>(item.clone()) else {
+            return Err(HttpError::bad_request("A note block is invalid."));
+        };
+        blocks.push(block);
+    }
+    Ok(Some(rich::normalize_blocks(blocks)))
+}
+
 /// Validate a request body (an array of operations, or `{ ops: [...] }`) and
 /// return the canonical operations to apply.
 pub fn normalize_ops(input: &Value, now: &str) -> Result<Vec<Op>, HttpError> {
@@ -94,6 +119,7 @@ fn normalize_op(op: &Value, index: usize, now: &str) -> Result<Op, HttpError> {
             let title = field_text(&optional_text(note, "title"), "Note title", LIMITS.title)?;
             let body = field_text(&optional_text(note, "body"), "Note", LIMITS.note)?;
             let created_at = timestamp(note.get("createdAt"), Some(&at))?;
+            let blocks = validate_blocks(note.get("blocks"))?;
             Ok(Op::NoteCreate {
                 at,
                 note: Note {
@@ -102,6 +128,7 @@ fn normalize_op(op: &Value, index: usize, now: &str) -> Result<Op, HttpError> {
                     body,
                     created_at,
                     updated_at: String::new(),
+                    blocks,
                 },
             })
         }
@@ -120,6 +147,7 @@ fn normalize_op(op: &Value, index: usize, now: &str) -> Result<Op, HttpError> {
             if let Some(body) = patch.get("body") {
                 clean.body = Some(field_text(body, "Note", LIMITS.note)?);
             }
+            clean.blocks = validate_blocks(patch.get("blocks"))?;
             if clean.is_empty() {
                 return Err(HttpError::bad_request("note.update changed nothing."));
             }
@@ -174,12 +202,37 @@ mod tests {
             (json!([{ "type": "note.create", "note": { "id": "n_abcdef", "title": "x".repeat(121) } }]), "Note title is too long (max 120)."),
             (json!([{ "type": "note.wat", "noteId": "n_abcdef" }]), "Unknown operation type: note.wat"),
             (json!([{ "type": "note.delete", "noteId": "n_abcdef", "at": "yesterday" }]), "A timestamp was invalid."),
+            (json!([{ "type": "note.update", "noteId": "n_abcdef", "patch": { "blocks": "x" } }]), "Note blocks must be a list."),
+            (json!([{ "type": "note.update", "noteId": "n_abcdef", "patch": { "blocks": [{ "type": "bogus" }] } }]), "A note block is invalid."),
+            (json!([{ "type": "note.update", "noteId": "n_abcdef", "patch": { "blocks": [{ "type": "table", "rows": 2 }] } }]), "A note block is invalid."),
         ];
         for (input, message) in cases {
             let err = normalize_ops(&input, NOW).unwrap_err();
             assert_eq!(err.status, 400);
             assert_eq!(err.message, message);
         }
+    }
+
+    #[test]
+    fn accepts_blocks() {
+        let ops = normalize_ops(
+            &json!([{ "type": "note.update", "noteId": "n_abcdef", "patch": { "blocks": [
+                { "type": "heading", "level": "h2", "text": "Hi" },
+                { "type": "table", "rows": 1, "cols": 2, "cells": ["a"] },
+            ] } }]),
+            NOW,
+        )
+        .unwrap();
+        match &ops[0] {
+            Op::NoteUpdate { patch, .. } => {
+                let blocks = patch.blocks.as_ref().unwrap();
+                assert_eq!(blocks.len(), 2);
+                assert_eq!(blocks[1], Block::Table { rows: 1, cols: 2, cells: vec!["a".into(), String::new()] });
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cleared = normalize_ops(&json!([{ "type": "note.update", "noteId": "n_abcdef", "patch": { "blocks": [] } }]), NOW).unwrap();
+        assert!(matches!(&cleared[0], Op::NoteUpdate { patch, .. } if patch.blocks == Some(vec![])));
     }
 
     #[test]
