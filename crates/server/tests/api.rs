@@ -298,6 +298,41 @@ async fn notes_persist_across_restarts() {
 }
 
 #[tokio::test]
+async fn inline_marks_persist_across_restarts() {
+    let data_dir = TempDir::new().unwrap();
+    let space_id;
+    let note_id;
+    {
+        let handle = start(options(&data_dir)).await;
+        let base = handle.url();
+        let client = reqwest::Client::new();
+        let created = create_space(&client, &base).await;
+        space_id = created["doc"]["id"].as_str().unwrap().to_string();
+        note_id = created["doc"]["notes"][0]["id"].as_str().unwrap().to_string();
+        let op = json!({ "type": "note.update", "noteId": note_id, "at": "2025-01-01T00:00:00.000Z", "patch": {
+            "blocks": [{ "type": "paragraph", "text": "hello world" }],
+            "marks": [[{ "len": 5, "i": true }, { "len": 6, "s": true }]],
+        } });
+        let response = client.post(format!("{base}/api/spaces/{space_id}/ops")).json(&json!({ "ops": [op] })).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let got: Value = client.get(format!("{base}/api/spaces/{space_id}")).send().await.unwrap().json().await.unwrap();
+        let note = got["doc"]["notes"].as_array().unwrap().iter().find(|n| n["id"] == note_id).unwrap();
+        assert_eq!(note["marks"][0][0]["len"], 5);
+        assert_eq!(note["marks"][0][0]["i"], true);
+        assert_eq!(note["marks"][0][1]["s"], true);
+        handle.shutdown().await;
+    }
+    let handle = start(options(&data_dir)).await;
+    let base = handle.url();
+    let client = reqwest::Client::new();
+    let got: Value = client.get(format!("{base}/api/spaces/{space_id}")).send().await.unwrap().json().await.unwrap();
+    let note = got["doc"]["notes"].as_array().unwrap().iter().find(|n| n["id"] == note_id).unwrap();
+    assert_eq!(note["marks"][0][0]["i"], true);
+    assert_eq!(note["marks"][0][1]["s"], true);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn legacy_project_files_are_migrated_on_load() {
     let data_dir = TempDir::new().unwrap();
     let id = "legacyspace123456789";

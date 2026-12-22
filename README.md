@@ -12,8 +12,9 @@ autosave, copy, and a private link you can open on your other devices. No accoun
 The note editor also has a light formatting toolbar (the pill at the bottom): an **Aa** menu for
 titles, headings, lists, quotes and monospaced text, a checklist, tables, and a selection bubble for
 bold, italic and underline. Markdown-style shortcuts work while typing (`# `, `- `, `1. `, `> `,
-`[ ] `, ```` ``` ````), and every formatted note still stores plain title and body text so it stays
-readable everywhere.
+`[ ] `, ```` ``` ````), inline formatting like bold, italics, underline and strikethrough syncs
+across devices and survives refreshes, and every formatted note still stores plain title and body
+text so it stays readable everywhere.
 
 Everything is written in Rust: the server, the shared sync rules, the browser app (compiled to
 WebAssembly), and the sharing script.

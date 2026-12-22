@@ -80,6 +80,7 @@ pub fn create_seed_space() -> Space {
                 created_at: ago(2 * HOUR),
                 updated_at: ago(2 * HOUR),
                 blocks: None,
+                marks: None,
             },
             Note {
                 id: new_note_id(),
@@ -88,6 +89,7 @@ pub fn create_seed_space() -> Space {
                 created_at: ago(30 * MINUTE),
                 updated_at: ago(30 * MINUTE),
                 blocks: None,
+                marks: None,
             },
         ],
         created_at: at.clone(),

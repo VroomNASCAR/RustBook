@@ -12,47 +12,8 @@ use rustbook_core::model::HeadingLevel;
 use rustbook_core::rich;
 use rustbook_core::Block;
 
-/// Inline character marks: bold, italic, underline, strikethrough, monospace
-/// and the accent-styled inline quote.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Marks {
-    pub b: bool,
-    pub i: bool,
-    pub u: bool,
-    pub s: bool,
-    pub code: bool,
-    pub quote: bool,
-}
-
-impl Marks {
-    pub fn is_plain(&self) -> bool {
-        *self == Marks::default()
-    }
-
-    pub fn has(&self, mark: &str) -> bool {
-        match mark {
-            "b" => self.b,
-            "i" => self.i,
-            "u" => self.u,
-            "s" => self.s,
-            "code" => self.code,
-            "quote" => self.quote,
-            _ => false,
-        }
-    }
-
-    pub fn toggle(&mut self, mark: &str) {
-        match mark {
-            "b" => self.b = !self.b,
-            "i" => self.i = !self.i,
-            "u" => self.u = !self.u,
-            "s" => self.s = !self.s,
-            "code" => self.code = !self.code,
-            "quote" => self.quote = !self.quote,
-            _ => {}
-        }
-    }
-}
+pub use rustbook_core::model::Marks;
+use rustbook_core::model::MarkRun;
 
 /// Character marks for every character of every block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -102,6 +63,62 @@ impl MarksVec {
                 *slot = marks;
             }
         }
+    }
+}
+
+/// Decode persisted inline-mark runs into per-character marks for `blocks`.
+pub fn marks_from_note(blocks: &[Block], marks: Option<&[Vec<MarkRun>]>) -> MarksVec {
+    let mut out = MarksVec::for_blocks(blocks);
+    let Some(doc) = marks else { return out };
+    for (bi, runs) in doc.iter().enumerate() {
+        let Some(slots) = out.0.get_mut(bi) else { break };
+        let mut pos = 0usize;
+        for run in runs {
+            let m = run.marks();
+            let take = (run.len as usize).min(slots.len().saturating_sub(pos));
+            for slot in slots.iter_mut().skip(pos).take(take) {
+                *slot = m;
+            }
+            pos += take;
+            if pos >= slots.len() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Encode per-character marks as canonical persisted runs, or `None` when
+/// every character is plain.
+pub fn marks_to_note(blocks: &[Block], marks: &MarksVec) -> Option<Vec<Vec<MarkRun>>> {
+    let fitted = marks.fit(blocks);
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut any = false;
+    for (i, block) in blocks.iter().enumerate() {
+        if matches!(block, Block::Code { .. } | Block::Table { .. }) {
+            out.push(Vec::new());
+            continue;
+        }
+        let slots = fitted.0.get(i).cloned().unwrap_or_default();
+        let mut runs: Vec<MarkRun> = Vec::new();
+        for m in slots {
+            if !m.is_plain() {
+                any = true;
+            }
+            if let Some(last) = runs.last_mut() {
+                if last.marks() == m {
+                    last.len = last.len.saturating_add(1);
+                    continue;
+                }
+            }
+            runs.push(MarkRun::from_marks(1, m));
+        }
+        out.push(runs);
+    }
+    if any {
+        Some(out)
+    } else {
+        None
     }
 }
 
@@ -852,8 +869,29 @@ pub fn toggle_check(blocks: &mut [Block], marks: &mut MarksVec, item: &CheckItem
 
 /// The blocks to save: a plain text block that is a single `[ ] notes` line
 /// becomes a task-list block, so the checklist panel and the note agree.
-pub fn normalize_for_save(blocks: &[Block]) -> Vec<Block> {
-    blocks.iter().map(normalize_block).collect()
+/// Inline marks are kept aligned when a block's saved text drops a marker.
+pub fn normalize_for_save_with_marks(blocks: &[Block], marks: &MarksVec) -> (Vec<Block>, MarksVec) {
+    let fitted = marks.fit(blocks);
+    let mut out_blocks = Vec::with_capacity(blocks.len());
+    let mut out_marks = MarksVec(Vec::with_capacity(blocks.len()));
+    for (i, block) in blocks.iter().enumerate() {
+        let normalized = normalize_block(block);
+        let old_text = block_text(block);
+        let new_text = block_text(&normalized);
+        let old_len = char_len(old_text);
+        let new_len = char_len(new_text);
+        let source = fitted.0.get(i).cloned().unwrap_or_default();
+        let aligned = if old_len == new_len {
+            source
+        } else if old_len > new_len && old_text.ends_with(new_text) {
+            source.into_iter().skip(old_len - new_len).take(new_len).collect()
+        } else {
+            vec![Marks::default(); new_len]
+        };
+        out_blocks.push(normalized);
+        out_marks.0.push(aligned);
+    }
+    (out_blocks, out_marks)
 }
 
 fn normalize_block(block: &Block) -> Block {
@@ -1168,8 +1206,9 @@ mod tests {
     #[test]
     fn saving_turns_marker_blocks_into_tasks() {
         let blocks = vec![p("[ ] ship it"), p("[x] done"), p("plain"), Block::Quote { text: "[x] quoted".into() }];
+        let plain = MarksVec::for_blocks(&blocks);
         assert_eq!(
-            normalize_for_save(&blocks),
+            normalize_for_save_with_marks(&blocks, &plain).0,
             vec![
                 Block::Todo { text: "ship it".into(), done: false },
                 Block::Todo { text: "done".into(), done: true },
@@ -1177,5 +1216,32 @@ mod tests {
                 Block::Todo { text: "quoted".into(), done: true },
             ]
         );
+        // Marks shift past the dropped marker instead of shifting onto the wrong text.
+        let mut m = plain;
+        m.set_range(0, 4, 7, Marks { i: true, ..Marks::default() });
+        let (saved, saved_marks) = normalize_for_save_with_marks(&blocks, &m);
+        assert_eq!(saved[0], Block::Todo { text: "ship it".into(), done: false });
+        assert!(saved_marks.get(0, 0).i && saved_marks.get(0, 2).i);
+        assert!(!saved_marks.get(0, 3).i && !saved_marks.get(0, 6).i);
+        assert_eq!(saved_marks.0[0].len(), 7);
+    }
+
+    #[test]
+    fn marks_round_trip_through_persisted_runs() {
+        let blocks = vec![p("hello world"), p("plain"), Block::Code { text: "code".into() }];
+        let mut m = plain(&blocks);
+        m.set_range(0, 0, 5, Marks { b: true, ..Marks::default() });
+        m.set_range(0, 6, 11, Marks { i: true, s: true, ..Marks::default() });
+        let runs = marks_to_note(&blocks, &m).unwrap();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0][0].len, 5);
+        assert!(runs[0][0].b);
+        assert_eq!(runs[0][1].len, 1);
+        assert!(runs[0][1].marks().is_plain());
+        assert_eq!(runs[0][2].len, 5);
+        assert!(runs[0][2].i && runs[0][2].s);
+        assert!(runs[2].is_empty());
+        assert_eq!(marks_from_note(&blocks, Some(&runs)), m);
+        assert_eq!(marks_to_note(&blocks, &marks_from_note(&blocks, None)), None);
     }
 }

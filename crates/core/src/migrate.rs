@@ -60,6 +60,7 @@ pub fn migrate_space(mut value: Value) -> Value {
                 created_at: stamp("createdAt", &created_default),
                 updated_at: stamp("updatedAt", &updated_default),
                 blocks: None,
+                marks: None,
             }
         })
         .collect();

@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::model::{Block, Note};
+use crate::model::{Block, MarkRun, Note};
 use crate::ops::{is_id, Op, Patch, LIMITS};
 use crate::rich;
 use crate::time::{format_iso, parse_iso};
@@ -83,6 +83,44 @@ fn validate_blocks(value: Option<&Value>) -> Result<Option<Vec<Block>>, HttpErro
     Ok(Some(rich::normalize_blocks(blocks)))
 }
 
+/// Validate an optional `marks` field. Missing is `None`; `null` or an empty
+/// array clears inline formatting; otherwise it must be one list of run lists.
+fn validate_marks(value: Option<&Value>) -> Result<Option<Vec<Vec<MarkRun>>>, HttpError> {
+    let Some(value) = value else { return Ok(None) };
+    if value.is_null() {
+        return Ok(Some(Vec::new()));
+    }
+    let Value::Array(block_list) = value else {
+        return Err(HttpError::bad_request("Note marks must be a list."));
+    };
+    if block_list.len() > rich::MAX_BLOCKS {
+        return Err(HttpError::bad_request("Note marks are invalid."));
+    }
+    let mut out = Vec::with_capacity(block_list.len());
+    let mut total_runs = 0usize;
+    for block in block_list {
+        let Value::Array(run_list) = block else {
+            return Err(HttpError::bad_request("Note marks are invalid."));
+        };
+        let mut runs = Vec::with_capacity(run_list.len());
+        for run in run_list {
+            let Ok(parsed) = serde_json::from_value::<MarkRun>(run.clone()) else {
+                return Err(HttpError::bad_request("Note marks are invalid."));
+            };
+            total_runs += 1;
+            if total_runs > rich::MAX_MARK_RUNS {
+                return Err(HttpError::bad_request(format!(
+                    "Note has too many formatting runs (max {}).",
+                    rich::MAX_MARK_RUNS
+                )));
+            }
+            runs.push(parsed);
+        }
+        out.push(runs);
+    }
+    Ok(Some(out))
+}
+
 /// Validate a request body (an array of operations, or `{ ops: [...] }`) and
 /// return the canonical operations to apply.
 pub fn normalize_ops(input: &Value, now: &str) -> Result<Vec<Op>, HttpError> {
@@ -120,6 +158,8 @@ fn normalize_op(op: &Value, index: usize, now: &str) -> Result<Op, HttpError> {
             let body = field_text(&optional_text(note, "body"), "Note", LIMITS.note)?;
             let created_at = timestamp(note.get("createdAt"), Some(&at))?;
             let blocks = validate_blocks(note.get("blocks"))?;
+            let marks = validate_marks(note.get("marks"))?;
+            let marks = rich::normalize_marks(blocks.as_deref().unwrap_or(&[]), marks);
             Ok(Op::NoteCreate {
                 at,
                 note: Note {
@@ -129,6 +169,7 @@ fn normalize_op(op: &Value, index: usize, now: &str) -> Result<Op, HttpError> {
                     created_at,
                     updated_at: String::new(),
                     blocks,
+                    marks,
                 },
             })
         }
@@ -148,6 +189,7 @@ fn normalize_op(op: &Value, index: usize, now: &str) -> Result<Op, HttpError> {
                 clean.body = Some(field_text(body, "Note", LIMITS.note)?);
             }
             clean.blocks = validate_blocks(patch.get("blocks"))?;
+            clean.marks = validate_marks(patch.get("marks"))?;
             if clean.is_empty() {
                 return Err(HttpError::bad_request("note.update changed nothing."));
             }
@@ -233,6 +275,32 @@ mod tests {
         }
         let cleared = normalize_ops(&json!([{ "type": "note.update", "noteId": "n_abcdef", "patch": { "blocks": [] } }]), NOW).unwrap();
         assert!(matches!(&cleared[0], Op::NoteUpdate { patch, .. } if patch.blocks == Some(vec![])));
+    }
+
+    #[test]
+    fn accepts_and_validates_marks() {
+        let ops = normalize_ops(
+            &json!([{ "type": "note.update", "noteId": "n_abcdef", "patch": {
+                "blocks": [{ "type": "paragraph", "text": "hello" }],
+                "marks": [[{ "len": 2, "b": true }, { "len": 3, "i": true }]],
+            } }]),
+            NOW,
+        )
+        .unwrap();
+        match &ops[0] {
+            Op::NoteUpdate { patch, .. } => {
+                let marks = patch.marks.as_ref().unwrap();
+                assert_eq!(marks.len(), 1);
+                assert_eq!(marks[0][0], MarkRun { len: 2, b: true, i: false, u: false, s: false, code: false, quote: false });
+                assert_eq!(marks[0][1].len, 3);
+                assert!(marks[0][1].i);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(normalize_ops(&json!([{ "type": "note.update", "noteId": "n_abcdef", "patch": { "marks": "x" } }]), NOW).is_err());
+        assert!(normalize_ops(&json!([{ "type": "note.update", "noteId": "n_abcdef", "patch": { "marks": [[{ "len": "x" }]] } }]), NOW).is_err());
+        let cleared = normalize_ops(&json!([{ "type": "note.update", "noteId": "n_abcdef", "patch": { "marks": [] } }]), NOW).unwrap();
+        assert!(matches!(&cleared[0], Op::NoteUpdate { patch, .. } if patch.marks == Some(vec![])));
     }
 
     #[test]

@@ -2,13 +2,15 @@
 //! from them (for older clients and previews), and turning an old plain-text
 //! note into blocks the first time it is edited with formatting.
 
-use crate::model::{Block, HeadingLevel, Note};
+use crate::model::{Block, HeadingLevel, MarkRun, Note};
 use crate::ops::LIMITS;
 
 /// Upper bound on blocks in one note, to keep a note within the size limits.
 pub const MAX_BLOCKS: usize = 2_000;
 /// Upper bound on a table's rows or columns.
 pub const MAX_TABLE_SIDE: u32 = 50;
+/// Upper bound on inline formatting runs in one note.
+pub const MAX_MARK_RUNS: usize = 8_000;
 
 /// Coerce blocks to their canonical form. Each block costs at least five
 /// characters of its plain-text rendering, so the block count is capped by
@@ -39,6 +41,79 @@ pub fn normalize_blocks(mut blocks: Vec<Block>) -> Vec<Block> {
         }
     }
     blocks
+}
+
+/// Number of characters that can carry inline marks in `block` (tables carry
+/// formatted cell text only as plain text).
+fn mark_len(block: &Block) -> usize {
+    match block {
+        Block::Table { .. } => 0,
+        other => block_text(other).chars().count(),
+    }
+}
+
+/// Coerce persisted inline marks into their canonical form: one run list per
+/// block, runs covering the block's whole text, adjacent equal runs merged,
+/// and `None` when every character is plain. Marks on monospace blocks and
+/// tables are dropped because those blocks render plain.
+pub fn normalize_marks(blocks: &[Block], marks: Option<Vec<Vec<MarkRun>>>) -> Option<Vec<Vec<MarkRun>>> {
+    let marks = marks?;
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut any = false;
+    let mut total_runs = 0usize;
+    for (i, block) in blocks.iter().enumerate() {
+        let len = mark_len(block);
+        if len == 0 || matches!(block, Block::Code { .. } | Block::Table { .. }) {
+            out.push(Vec::new());
+            continue;
+        }
+        let input = marks.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        let mut runs: Vec<MarkRun> = Vec::new();
+        let mut remaining = len;
+        for raw in input {
+            if remaining == 0 {
+                break;
+            }
+            let take = (raw.len as usize).min(remaining);
+            if take == 0 {
+                continue;
+            }
+            let m = raw.marks();
+            if !m.is_plain() {
+                any = true;
+            }
+            if let Some(last) = runs.last_mut() {
+                if last.marks() == m {
+                    last.len = last.len.saturating_add(take as u32);
+                    remaining -= take;
+                    continue;
+                }
+            }
+            runs.push(MarkRun::from_marks(take as u32, m));
+            remaining -= take;
+        }
+        if remaining > 0 {
+            if let Some(last) = runs.last_mut() {
+                if last.marks().is_plain() {
+                    last.len = last.len.saturating_add(remaining as u32);
+                } else {
+                    runs.push(MarkRun::plain(remaining as u32));
+                }
+            } else {
+                runs.push(MarkRun::plain(remaining as u32));
+            }
+        }
+        total_runs += runs.len();
+        if total_runs > MAX_MARK_RUNS {
+            return None;
+        }
+        out.push(runs);
+    }
+    if any {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// Collapse `\r\n` / `\r` to `\n`.
@@ -231,6 +306,31 @@ mod tests {
         let Block::Table { rows, cols, cells } = &blocks[0] else { panic!() };
         assert_eq!((*rows, *cols), (2, 2));
         assert_eq!(cells, &vec!["a\nb".to_string(), String::new(), String::new(), String::new()]);
+    }
+
+    #[test]
+    fn normalizes_inline_marks_into_full_runs() {
+        let blocks = vec![
+            Block::Paragraph { text: "hello".into() },
+            Block::Code { text: "code".into() },
+            Block::Paragraph { text: "plain".into() },
+        ];
+        let marks = vec![
+            vec![MarkRun::from_marks(2, crate::model::Marks { b: true, ..Default::default() }), MarkRun::from_marks(3, crate::model::Marks { i: true, ..Default::default() })],
+            vec![MarkRun::from_marks(4, crate::model::Marks { b: true, ..Default::default() })],
+            vec![],
+        ];
+        let normalized = normalize_marks(&blocks, Some(marks)).unwrap();
+        assert_eq!(normalized.len(), 3);
+        assert_eq!(normalized[0][0].len, 2);
+        assert!(normalized[0][0].b);
+        assert_eq!(normalized[0][1].len, 3);
+        assert!(normalized[0][1].i);
+        assert!(normalized[1].is_empty());
+        assert_eq!(normalized[2], vec![MarkRun::plain(5)]);
+        assert_eq!(normalize_marks(&[Block::Paragraph { text: "plain".into() }], Some(vec![vec![MarkRun::plain(5)]])), None);
+        let clipped = normalize_marks(&[Block::Paragraph { text: "abc".into() }], Some(vec![vec![MarkRun::from_marks(10, crate::model::Marks { s: true, ..Default::default() })]]));
+        assert_eq!(clipped.unwrap()[0][0].len, 3);
     }
 
     #[test]

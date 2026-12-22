@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::model::{Note, Space};
+use crate::model::{MarkRun, Note, Space};
 use crate::rich;
 use crate::time::{normalize, now_iso, parse_iso};
 
@@ -48,11 +48,15 @@ pub struct Patch {
     /// note back into plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<crate::model::Block>>,
+    /// Inline formatting runs parallel to `blocks`. `Some(vec![])` clears all
+    /// inline formatting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<Vec<Vec<MarkRun>>>,
 }
 
 impl Patch {
     pub fn is_empty(&self) -> bool {
-        self.title.is_none() && self.body.is_none() && self.blocks.is_none()
+        self.title.is_none() && self.body.is_none() && self.blocks.is_none() && self.marks.is_none()
     }
 }
 
@@ -90,6 +94,35 @@ fn blocks_value(value: Option<&Value>) -> Option<Vec<crate::model::Block>> {
     Some(rich::normalize_blocks(blocks))
 }
 
+/// Leniently parse a `marks` field: present `null` or `[]` clears inline
+/// formatting, a valid array of run lists is returned, and malformed values
+/// reject the operation.
+fn marks_value(value: Option<&Value>) -> Result<Option<Vec<Vec<MarkRun>>>, ()> {
+    match value {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(Vec::new())),
+        Some(Value::Array(blocks)) => {
+            let mut out = Vec::with_capacity(blocks.len());
+            let mut total = 0usize;
+            for block in blocks {
+                let Value::Array(runs) = block else { return Err(()) };
+                let mut block_runs = Vec::with_capacity(runs.len());
+                for run in runs {
+                    let Ok(parsed) = serde_json::from_value::<MarkRun>(run.clone()) else { return Err(()) };
+                    total += 1;
+                    if total > rich::MAX_MARK_RUNS {
+                        return Err(());
+                    }
+                    block_runs.push(parsed);
+                }
+                out.push(block_runs);
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(()),
+    }
+}
+
 /// The timestamp an operation carries, falling back to `fallback` when it is
 /// missing or unparseable (mirrors the old browser-side behaviour).
 pub fn op_time(op: &Map<String, Value>, fallback: &str) -> String {
@@ -118,9 +151,11 @@ pub fn canonical_op(value: &Value, fallback_at: &str) -> Option<Value> {
                 _ => at.clone(),
             };
             let blocks = blocks_value(note.get("blocks"));
+            let marks = marks_value(note.get("marks")).ok()?;
+            let marks = rich::normalize_marks(blocks.as_deref().unwrap_or(&[]), marks);
             serde_json::to_value(Op::NoteCreate {
                 at,
-                note: Note { id: id.to_string(), title, body, created_at, updated_at: String::new(), blocks },
+                note: Note { id: id.to_string(), title, body, created_at, updated_at: String::new(), blocks, marks },
             })
             .ok()
         }
@@ -140,6 +175,8 @@ pub fn canonical_op(value: &Value, fallback_at: &str) -> Option<Value> {
             if let Some(blocks) = blocks_value(patch.get("blocks")) {
                 clean.blocks = Some(blocks);
             }
+            let marks = marks_value(patch.get("marks")).ok()?;
+            clean.marks = marks;
             if clean.is_empty() {
                 return None;
             }
@@ -174,13 +211,16 @@ pub fn apply_op_at(space: &mut Space, op: &Value, now: &str) -> bool {
             if space.note(&note.id).is_some() {
                 return false;
             }
+            let blocks = note.blocks;
+            let marks = rich::normalize_marks(blocks.as_deref().unwrap_or(&[]), note.marks);
             let mut created = Note {
                 id: note.id,
                 title: note.title,
                 body: note.body,
                 created_at: if note.created_at.is_empty() { at.clone() } else { note.created_at },
                 updated_at: at.clone(),
-                blocks: note.blocks,
+                blocks,
+                marks,
             };
             rich::sync_plain_text(&mut created);
             space.notes.insert(0, created);
@@ -194,24 +234,39 @@ pub fn apply_op_at(space: &mut Space, op: &Value, now: &str) -> bool {
             let Some(note) = space.note_mut(&note_id) else {
                 return false;
             };
+            let blocks_changed = patch.blocks.is_some();
+            let body_changed = patch.body.is_some();
             if let Some(title) = patch.title {
                 note.title = title;
             }
             if let Some(body) = patch.body {
                 note.body = body;
                 // Plain-text edits (from an older client) replace rich blocks.
-                if patch.blocks.is_none() {
+                if !blocks_changed {
                     note.blocks = None;
+                    note.marks = None;
                 }
             }
             if let Some(mut blocks) = patch.blocks {
                 if blocks.is_empty() {
                     note.blocks = None;
+                    note.marks = None;
                 } else {
                     blocks = rich::normalize_blocks(blocks);
                     note.blocks = Some(blocks);
                     rich::sync_plain_text(note);
                 }
+            }
+            if let Some(raw_marks) = patch.marks {
+                if note.blocks.is_some() {
+                    note.marks = rich::normalize_marks(note.blocks.as_deref().unwrap_or(&[]), Some(raw_marks));
+                } else {
+                    note.marks = None;
+                }
+            } else if blocks_changed || body_changed {
+                // Blocks sent without marks come from a client that does not
+                // store inline formatting; keep the note consistent (plain).
+                note.marks = None;
             }
             note.updated_at = at.clone();
             space.updated_at = at;
@@ -286,6 +341,7 @@ mod tests {
             created_at: "2024-01-01T00:00:00.000Z".into(),
             updated_at: "2024-01-01T00:00:00.000Z".into(),
             blocks: None,
+            marks: None,
         });
         apply_ops(&mut space, &[json!({ "type": "note.update", "noteId": "n_sharednote", "at": "2024-01-02T00:00:00.000Z", "patch": { "body": "from device one" } })]);
         apply_ops(&mut space, &[json!({ "type": "note.update", "noteId": "n_sharednote", "at": "2024-01-02T00:00:01.000Z", "patch": { "title": "B" } })]);
@@ -316,6 +372,38 @@ mod tests {
         assert_eq!(space.notes.len(), 1);
         assert_eq!(space.notes[0].id, "n_bbbbbb");
         assert_eq!(apply_ops(&mut space, &[json!({ "type": "note.delete", "noteId": "n_aaaaaa" })]), 0);
+    }
+
+    #[test]
+    fn inline_marks_are_applied_and_cleared() {
+        let mut space = space();
+        apply_ops(&mut space, &[json!({ "type": "note.create", "at": "2024-01-02T00:00:00Z", "note": { "id": "n_marknote", "title": "", "body": "old" } })]);
+        let update = json!({ "type": "note.update", "noteId": "n_marknote", "at": "2024-01-02T00:00:01Z", "patch": {
+            "blocks": [{ "type": "paragraph", "text": "hello world" }],
+            "marks": [[{ "len": 5, "i": true }, { "len": 6, "s": true }]],
+        } });
+        assert_eq!(apply_ops(&mut space, &[update]), 1);
+        let marks = space.notes[0].marks.as_ref().unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0][0].len, 5);
+        assert!(marks[0][0].i);
+        assert!(marks[0][1].s);
+
+        // Updating marks alone keeps the blocks.
+        let marks_only = json!({ "type": "note.update", "noteId": "n_marknote", "at": "2024-01-02T00:00:02Z", "patch": {
+            "marks": [[{ "len": 5, "b": true }, { "len": 6, "u": true, "s": true }]],
+        } });
+        assert_eq!(apply_ops(&mut space, &[marks_only]), 1);
+        let marks = space.notes[0].marks.as_ref().unwrap();
+        assert!(marks[0][0].b && !marks[0][0].i);
+        assert!(marks[0][1].u && marks[0][1].s);
+
+        // A legacy blocks update without marks clears inline formatting.
+        let legacy = json!({ "type": "note.update", "noteId": "n_marknote", "at": "2024-01-02T00:00:03Z", "patch": {
+            "blocks": [{ "type": "paragraph", "text": "hello world" }],
+        } });
+        assert_eq!(apply_ops(&mut space, &[legacy]), 1);
+        assert!(space.notes[0].marks.is_none());
     }
 
     #[test]

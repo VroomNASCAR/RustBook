@@ -608,7 +608,7 @@ impl AppState {
                 Some(blocks) if !blocks.is_empty() => {
                     self.editor.rich = true;
                     self.editor.blocks = blocks.clone();
-                    self.editor.marks = MarksVec::for_blocks(&self.editor.blocks);
+                    self.editor.marks = editor::marks_from_note(&self.editor.blocks, note.marks.as_deref());
                 }
                 _ => {
                     self.editor.plain_title = note.title.clone();
@@ -652,7 +652,7 @@ impl AppState {
             Some(blocks) if !blocks.is_empty() => {
                 self.editor.rich = true;
                 self.editor.blocks = blocks.clone();
-                self.editor.marks = MarksVec::for_blocks(&self.editor.blocks);
+                self.editor.marks = editor::marks_from_note(&self.editor.blocks, note.marks.as_deref());
             }
             _ => {
                 self.editor.plain_title = note.title.clone();
@@ -695,7 +695,11 @@ impl AppState {
         // own saved edit echoing back after the timer fired) is adopted.
         if self.editor.note_id.as_deref() == Some(note.id.as_str()) {
             let same = if note.blocks.is_some() || self.editor.rich {
-                note.blocks.as_deref().map(|b| !b.is_empty()).unwrap_or(false) && note.blocks.as_deref() == Some(self.editor.blocks.as_slice())
+                let blocks_same = note.blocks.as_deref().map(|b| !b.is_empty()).unwrap_or(false)
+                    && note.blocks.as_deref() == Some(self.editor.blocks.as_slice());
+                let marks_same = blocks_same
+                    && editor::marks_from_note(&self.editor.blocks, note.marks.as_deref()) == self.editor.marks;
+                blocks_same && marks_same
             } else {
                 note.title == self.editor.plain_title && note.body == self.editor.plain_body
             };
@@ -740,7 +744,7 @@ impl AppState {
         }
         let at = now_iso();
         let id = new_note_id();
-        let note = Note { id: id.clone(), title: String::new(), body: String::new(), created_at: at.clone(), updated_at: at.clone(), blocks: None };
+        let note = Note { id: id.clone(), title: String::new(), body: String::new(), created_at: at.clone(), updated_at: at.clone(), blocks: None, marks: None };
         self.selected_note_id = Some(id.clone());
         self.nav_open = false;
         self.load_editor(Some(&note));
@@ -806,14 +810,26 @@ impl AppState {
 
         let mut patch = serde_json::Map::new();
         if self.editor.rich {
-            let blocks = editor::normalize_for_save(&self.editor.blocks);
+            let (blocks, marks) = editor::normalize_for_save_with_marks(&self.editor.blocks, &self.editor.marks);
+            let marks_doc = editor::marks_to_note(&blocks, &marks);
             let (title, body) = rich::derive_text(&blocks);
             let title: String = title.chars().take(LIMITS.title).collect();
             let body: String = body.chars().take(LIMITS.note).collect();
-            if note.blocks.as_deref() != Some(blocks.as_slice()) || note.title != title || note.body != body {
+            if note.blocks.as_deref() != Some(blocks.as_slice())
+                || note.marks != marks_doc
+                || note.title != title
+                || note.body != body
+            {
                 patch.insert("title".into(), Value::String(title));
                 patch.insert("body".into(), Value::String(body));
                 patch.insert("blocks".into(), serde_json::to_value(&blocks).unwrap_or(Value::Null));
+                patch.insert(
+                    "marks".into(),
+                    match &marks_doc {
+                        Some(doc) => serde_json::to_value(doc).unwrap_or(Value::Null),
+                        None => Value::Array(Vec::new()),
+                    },
+                );
             }
         } else {
             let title: String = self.editor.plain_title.trim().chars().take(LIMITS.title).collect();
@@ -2596,11 +2612,17 @@ fn bubble_hide() {
 /// hide it.
 fn bubble_refresh(app: &AppState) {
     let Some(bubble) = dom::by_id("sel-bubble") else { return };
-    if !app.editor.rich || dom::window().match_media("(pointer: coarse)").ok().flatten().map(|m| m.matches()).unwrap_or(false) {
+    if app.editor.note_id.is_none()
+        || richtext::root().is_none()
+        || dom::window().match_media("(pointer: coarse)").ok().flatten().map(|m| m.matches()).unwrap_or(false)
+    {
         bubble_hide();
         return;
     }
-    let show = match app.rich_sel() {
+    // Read the live DOM selection against the blocks on screen, so selecting
+    // text in a not-yet-formatted (plain) note shows the bubble too.
+    let blocks = app.display_blocks();
+    let show = match richtext::read_sel(&blocks) {
         Some(sel) => matches!(sel, Sel::Range { start, end, .. } if end > start),
         None => false,
     };
@@ -2914,6 +2936,7 @@ fn register_listeners() {
     keydown.forget();
 
     forget_listener(document_target, "selectionchange", |_| on_selection_change());
+    forget_listener(document_target, "mouseup", |_| refresh_bars());
     forget_listener(window_target, "resize", |_event: Event| {
         with_app(|app| {
             if fmt_is_open() {
@@ -3040,6 +3063,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             blocks: None,
+            marks: None,
         };
         assert_eq!(note_title(&note), "Untitled note");
         assert_eq!(preview_text(&note), "one two three");
