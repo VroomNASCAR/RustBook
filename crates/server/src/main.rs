@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use rustbook_server::{RustBookServer, ServerOptions};
+use rustbook_server::{load_env_file, use_embedded_assets, RustBookServer, ServerOptions};
 
 #[tokio::main]
 async fn main() {
@@ -16,11 +16,13 @@ async fn main() {
         }
     };
 
+    use_embedded_assets();
     let root = ServerOptions::default_root();
-    if !root.join("public/pkg/rustbook_web_bg.wasm").is_file() {
+    load_env_file(&root);
+    if !root.join("public/pkg/rustbook_web_bg.wasm").is_file() && !root.join("public").is_dir() {
         eprintln!("Warning: the web app is not built yet. Run ./scripts/build-web.sh (or make build-web).");
     }
-    let mut options = ServerOptions::for_root(root);
+    let mut options = ServerOptions::for_app_root(&root);
     options.port = port;
     let server = RustBookServer::new(options);
     let handle = match server.listen(addr).await {

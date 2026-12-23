@@ -47,6 +47,40 @@ pub fn safe_join(base: &Path, decoded: &str) -> Option<PathBuf> {
     }
 }
 
+
+/// Turn a decoded URL path into the key used by the embedded asset table,
+/// e.g. `/pkg/app.wasm` under `public` becomes `public/pkg/app.wasm`.
+pub fn embedded_key(base: &str, decoded: &str) -> Option<String> {
+    if !decoded.starts_with('/') || decoded.contains('\0') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in decoded.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => {
+                if other.contains(':') {
+                    return None;
+                }
+                parts.push(other);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("{base}/{}", parts.join("/")))
+}
+
+/// A browser-app file built into this executable, when the disk copy is absent.
+pub fn load_embedded(key: &str, display_path: &str) -> Option<FileData> {
+    let data = crate::embedded::file(key)?;
+    Some(FileData { path: PathBuf::from(display_path), data: data.to_vec() })
+}
+
 pub async fn load_file(path: &Path) -> Option<FileData> {
     let stat = tokio::fs::metadata(path).await.ok()?;
     if !stat.is_file() {
@@ -175,6 +209,16 @@ mod tests {
         let text = String::from_utf8(scoped).unwrap();
         assert!(text.contains(r#"href="/manifest.webmanifest?space=abcdefghijklmnopqrstuvwx""#));
         assert!(!text.contains(r#"href="/manifest.webmanifest""#));
+    }
+
+    #[test]
+    fn embedded_keys_stay_inside_their_base() {
+        assert_eq!(embedded_key("public", "/index.html").as_deref(), Some("public/index.html"));
+        assert_eq!(embedded_key("public", "/pkg/rustbook_web_bg.wasm").as_deref(), Some("public/pkg/rustbook_web_bg.wasm"));
+        assert_eq!(embedded_key("assets", "/rustbook-mark.png").as_deref(), Some("assets/rustbook-mark.png"));
+        assert_eq!(embedded_key("public", "/../secret"), None);
+        assert_eq!(embedded_key("public", "/"), None);
+        assert_eq!(embedded_key("public", "/C:/Windows/win.ini"), None);
     }
 
     #[test]

@@ -12,40 +12,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustbook_server::{RustBookServer, ServerOptions};
-
-mod update;
-use update::UpdateOutcome;
+use rustbook_server::update::{self, UpdateOutcome};
+use rustbook_server::{load_env_file, use_embedded_assets, RustBookServer, ServerOptions};
 use serde_json::Value;
 use tokio::net::lookup_host;
 use tokio::time::sleep;
 
 const SHARE_OPTIONS_HELP: &str = "Get it at https://ngrok.com/download, then run: ngrok config add-authtoken <token>";
-
-fn load_env_file(root: &PathBuf) {
-    let file = root.join(".env");
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return;
-    };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, raw)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        if key.is_empty() || !key.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
-            continue;
-        }
-        if std::env::var_os(key).is_some() {
-            continue;
-        }
-        let value = raw.trim().trim_matches(|ch| ch == '\'' || ch == '"');
-        std::env::set_var(key, value);
-    }
-}
 
 fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).ok().filter(|value| !value.is_empty()).unwrap_or_else(|| default.to_string())
@@ -135,6 +108,7 @@ async fn wait_for_shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
+    use_embedded_assets();
     let root = ServerOptions::default_root();
     load_env_file(&root);
 
@@ -163,7 +137,7 @@ async fn main() {
     if already_running {
         println!("RustBook is already running on port {port}.");
     } else {
-        let mut options = ServerOptions::for_root(&root);
+        let mut options = ServerOptions::for_app_root(&root);
         let numeric_port: u16 = port.parse().unwrap_or(3000);
         options.port = numeric_port;
         let addr: SocketAddr = match format!("{host}:{port}").parse() {

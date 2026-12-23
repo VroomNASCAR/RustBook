@@ -1,8 +1,10 @@
 //! RustBook's HTTP + SSE server: JSON API, live sync streams and static files.
 
+mod embedded;
 mod sse;
 mod static_files;
 mod state;
+pub mod update;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -26,7 +28,16 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-pub use state::{ServerOptions, DEFAULT_MAX_SPACES, DEFAULT_MAX_STREAM_SUBSCRIBERS, DEFAULT_TUNNEL_API};
+pub use state::{
+    latest_space_id, load_env_file, migrate_legacy_data, persistent_data_dir, resolve_data_dir,
+    ServerOptions, DATA_DIR_ENV, DEFAULT_MAX_SPACES, DEFAULT_MAX_STREAM_SUBSCRIBERS, DEFAULT_TUNNEL_API,
+};
+
+/// Serve the browser app and assets that were built into this executable when
+/// no `public/` or `assets/` folder is available on disk (single-file desktop app).
+pub fn use_embedded_assets() {
+    embedded::enable();
+}
 
 /// Request bodies are capped at 1 MB.
 pub const MAX_BODY_BYTES: usize = 1_000_000;
@@ -403,7 +414,12 @@ async fn asset_file(State(state): State<Arc<AppState>>, Path(path): Path<String>
     };
     match static_files::load_file(&file_path).await {
         Some(file) => static_files::file_response(&file, true),
-        None => response_or_404(),
+        None => match static_files::embedded_key("assets", &decoded)
+            .and_then(|key| static_files::load_embedded(&key, &decoded))
+        {
+            Some(file) => static_files::file_response(&file, true),
+            None => response_or_404(),
+        },
     }
 }
 
@@ -445,8 +461,14 @@ async fn serve_public(State(state): State<Arc<AppState>>, req: Request) -> Respo
         return text_response(405, "Method not allowed.");
     }
 
-    let Some(mut file) = static_files::load_file(&file_path).await else {
-        return text_response(404, "Not found.");
+    let mut file = match static_files::load_file(&file_path).await {
+        Some(file) => file,
+        None => match static_files::embedded_key("public", &decoded)
+            .and_then(|key| static_files::load_embedded(&key, &decoded))
+        {
+            Some(file) => file,
+            None => return text_response(404, "Not found."),
+        },
     };
     if let Some(space_id) = &space {
         if pathname == "/" || pathname == "/index.html" {

@@ -21,7 +21,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "
 futures-util = "0.3"
 serde_json = { workspace = true }
 serde = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 if-addrs = "0.13"
 percent-encoding = "2"
 

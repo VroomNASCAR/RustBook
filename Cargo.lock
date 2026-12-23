@@ -815,6 +815,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustbook"
+version = "2.1.2"
+dependencies = [
+ "reqwest",
+ "rustbook-server",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "rustbook-core"
 version = "2.1.2"
 dependencies = [

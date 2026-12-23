@@ -21,32 +21,54 @@ WebAssembly), and the sharing script.
 
 ## Download a release
 
-Prebuilt binaries are attached to each
+Prebuilt files are attached to each
 [GitHub Release](https://github.com/VroomNASCAR/RustBook/releases/latest):
 
-| Platform | Download |
-| --- | --- |
-| Windows (x64) | `rustbook-windows-x64.zip` |
-| macOS (Apple silicon) | `rustbook-macos-arm64.tar.gz` |
-| macOS (Intel) | `rustbook-macos-x64.tar.gz` |
-| Linux (x64) | `rustbook-linux-x64.tar.gz` |
+| Platform | Single-file desktop app | Archive |
+| --- | --- | --- |
+| Windows (x64) | `rustbook-windows-x64.exe` | `rustbook-windows-x64.zip` |
+| macOS (Apple silicon) | `rustbook-macos-arm64` | `rustbook-macos-arm64.tar.gz` |
+| macOS (Intel) | `rustbook-macos-x64` | `rustbook-macos-x64.tar.gz` |
+| Linux (x64) | `rustbook-linux-x64` | `rustbook-linux-x64.tar.gz` |
 
-Each archive contains the `rustbook-server` and `rustbook-share` binaries together with the web app
-and assets, so you do not need Rust installed. You still need [ngrok](https://ngrok.com/download) for
-the public link:
+**Just want to run it?** Download the single-file app for your platform (on Windows that is the
+`.exe`), put it anywhere you like — such as your Desktop — and run it. It has the server, browser app
+and assets built in, so you do not need Rust, `cargo`, or a terminal. It starts RustBook, opens your
+saved notebook in your browser, and uses [ngrok](https://ngrok.com/download) for the public share link
+when ngrok is installed:
 
 ```bash
 ngrok config add-authtoken <your-ngrok-token>
 ```
 
-Run RustBook from the extracted folder:
+On macOS / Linux, mark the downloaded file executable once:
+`chmod +x rustbook-macos-arm64` (and on macOS, if Gatekeeper blocks it:
+`xattr -dr com.apple.quarantine rustbook-macos-arm64`). On Windows, SmartScreen may ask you to confirm
+running an app downloaded from the internet.
 
-- **Windows (PowerShell):** `.\rustbook-share.exe`
-- **macOS / Linux:** `./rustbook-share`
+The archives contain `rustbook-share`, `rustbook-server` and `rustbook` together with `public/` and
+`assets/`. Run `rustbook-share` (or `rustbook`) from the extracted folder:
 
-On macOS, if Gatekeeper blocks a downloaded binary, allow it with
-`xattr -dr com.apple.quarantine rustbook-share rustbook-server` (or run it from a folder you built
-yourself). On Windows, SmartScreen may ask you to confirm running an app downloaded from the internet.
+- **Windows (PowerShell):** `.\rustbook-share.exe` (or `.\rustbook.exe`)
+- **macOS / Linux:** `./rustbook-share` (or `./rustbook`)
+
+### Where your notebooks are saved
+
+RustBook keeps notebooks in one stable per-user folder, no matter where the executable lives or which
+folder you run `cargo run` from:
+
+| Platform | Notes folder |
+| --- | --- |
+| Windows | `%APPDATA%\RustBook\data` |
+| macOS | `~/Library/Application Support/RustBook/data` |
+| Linux | `$XDG_DATA_HOME/rustbook/data` (usually `~/.local/share/rustbook/data`) |
+
+Set `RUSTBOOK_DATA_DIR` (or pass `--data-dir <folder>` to `rustbook`) to choose another folder.
+
+If you already have an older `data/` folder in a RustBook checkout or extracted release, RustBook
+automatically copies those notebooks into the notes folder on startup — **your existing saved notebook
+is kept**, and the old files are left untouched as a backup. Because `cargo run` and the single-file
+desktop app both use this same folder, starting RustBook either way opens the same notebook.
 
 ## Update RustBook
 
@@ -100,6 +122,15 @@ That starts the server on this machine and opens a public https tunnel, printing
 Open that link on your iPhone, Mac, or Windows PC. The same notes appear everywhere, and edits
 sync live. Leave the command running while you want the notebook reachable; press Ctrl+C to stop.
 
+`cargo run` and `make share` use the same per-user notes folder as the desktop app (see
+[Where your notebooks are saved](#where-your-notebooks-are-saved)); an old `<RustBook>/data/` folder
+is imported automatically without deleting it. To build the single-file desktop executable locally:
+
+```bash
+make build-desktop   # target/release/rustbook (target/release/rustbook.exe on Windows)
+# or: cargo run --release -p rustbook
+```
+
 If the web app has not been compiled yet, the share command builds it for you.
 
 If you only want the local version (same Wi-Fi), build the web app once and start the server:
@@ -134,13 +165,20 @@ If `ngrok` is not recognized afterwards, reopen PowerShell.
 
 ### 2. Get RustBook and run it
 
-**Option A — prebuilt (no Rust needed):** download `rustbook-windows-x64.zip` from the
-[latest release](https://github.com/VroomNASCAR/RustBook/releases/latest), unzip it, open PowerShell
-in the extracted `rustbook-windows-x64` folder, and run:
+**Option A — prebuilt single-file app (no Rust needed):** download
+`rustbook-windows-x64.exe` from the
+[latest release](https://github.com/VroomNASCAR/RustBook/releases/latest), put it on your Desktop (or
+anywhere else), and double-click it — or run it from PowerShell:
 
 ```powershell
-.\rustbook-share.exe
+.\rustbook-windows-x64.exe
 ```
+
+It opens RustBook in your browser and saves notes in `%APPDATA%\RustBook\data`. An existing `data\`
+folder from a `cargo run` checkout is imported automatically.
+
+Prefer the folder install? Download `rustbook-windows-x64.zip`, unzip it, open PowerShell in the
+extracted `rustbook-windows-x64` folder, and run `.\rustbook-share.exe` (or `.\rustbook.exe`).
 
 **Option B — build from source:** install the Rust toolchain and build tools once:
 
@@ -209,7 +247,7 @@ and open http://localhost:3000. (With a prebuilt download, run `.\rustbook-serve
 - `rustbook-share` binds the local server to `127.0.0.1`, so Windows Firewall does not need an
   inbound rule when you use the ngrok link. To open the local server to other devices on your
   Wi-Fi, set `HOST=0.0.0.0` in `.env` and allow the server through Windows Firewall when prompted.
-- Your notes are saved as JSON files in `data\` next to the project folder.
+- Your notes are saved as JSON files in `%APPDATA%\RustBook\data` (existing `data\` folders from older runs are imported automatically and left in place).
 
 ## Use it on more than one device
 
@@ -256,11 +294,13 @@ On iPhone you can add the page to your Home Screen; on desktop you can install i
 ## Development
 
 ```bash
-make build      # compile the WebAssembly app and the native binaries
-make test       # cargo test --workspace
-make start      # local server only
-make share      # server + public ngrok tunnel
-make build-web  # only rebuild the browser app into public/pkg/
+make build          # compile the WebAssembly app and all native binaries, including `rustbook`
+make build-desktop  # only the single-file desktop app (target/release/rustbook)
+make test           # cargo test --workspace
+make start          # local server only
+make share          # server + public ngrok tunnel
+make desktop        # build and launch the single-file desktop app
+make build-web      # only rebuild the browser app into public/pkg/
 make clean
 ```
 
@@ -282,13 +322,15 @@ Layout:
 - `crates/server/` – HTTP + SSE server (axum/tokio), JSON API, static files
 - `crates/web/` – browser app compiled to WebAssembly (wasm-bindgen + web-sys)
 - `crates/share/` – starts the server and the ngrok tunnel (macOS, Linux, Windows)
+- `crates/desktop/` – single-file desktop app (`rustbook`, `.exe` on Windows): embeds the web app and
+  assets, opens your saved notebook in the browser, and shares the persistent notes folder
 - `public/` – static assets: HTML, styles, manifest, service worker, `boot.js`, icons, and the
   compiled WebAssembly bundle in `public/pkg/` (generated, gitignored)
 - `assets/` – logo, banner, and source images used by the README
 - `scripts/build-web.sh` – builds the WASM app into `public/pkg/`
 - `crates/*/tests/` – API and sync tests
 
-Notes are stored as JSON files in `data/` (gitignored). The browser app keeps a local cache and a
+Notes are stored as JSON files in the per-user notes folder above (an old `data/` folder is imported automatically). The browser app keeps a local cache and a
 queue of pending edits in `localStorage`, so edits made offline sync when you reconnect.
 
 ## License

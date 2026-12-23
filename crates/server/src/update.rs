@@ -17,7 +17,7 @@ use serde_json::Value;
 
 const RELEASES_API: &str = "https://api.github.com/repos/VroomNASCAR/RustBook/releases/latest";
 const SKIP_ENV: &str = "RUSTBOOK_SKIP_UPDATE_CHECK";
-const USER_AGENT: &str = concat!("rustbook-share/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("rustbook/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Version(u64, u64, u64);
@@ -52,7 +52,7 @@ fn skip_update_check() -> bool {
         .unwrap_or(false)
 }
 
-fn is_source_checkout(root: &Path) -> bool {
+pub fn is_source_checkout(root: &Path) -> bool {
     root.join("Cargo.toml").is_file() && root.join(".git").exists()
 }
 
@@ -85,6 +85,28 @@ fn platform_asset_name() -> Option<&'static str> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         return Some("rustbook-linux-x64.tar.gz");
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Asset name of the single-file desktop executable for this platform.
+pub fn standalone_asset_name() -> Option<&'static str> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        return Some("rustbook-windows-x64.exe");
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        return Some("rustbook-macos-arm64");
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        return Some("rustbook-macos-x64");
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        return Some("rustbook-linux-x64");
     }
     #[allow(unreachable_code)]
     None
@@ -224,6 +246,115 @@ async fn check_release_update(root: &Path) -> Result<UpdateOutcome, String> {
     spawn_helper(&script)?;
     println!("Update ready. RustBook is restarting...");
     Ok(UpdateOutcome::Restarting)
+}
+
+/// Update a single-file desktop executable in place from the matching release
+/// asset, then restart it. Used when the app runs on its own (for example
+/// `RustBook.exe` on the Desktop) instead of inside an extracted release folder.
+pub async fn maybe_update_standalone() -> Result<UpdateOutcome, String> {
+    if skip_update_check() {
+        return Ok(UpdateOutcome::Continue);
+    }
+    let Some(latest) = fetch_latest_release().await? else {
+        return Ok(UpdateOutcome::Continue);
+    };
+    let Some(current) = parse_version(env!("CARGO_PKG_VERSION")) else {
+        return Err("This RustBook build has an invalid version.".to_string());
+    };
+    if latest.version <= current {
+        return Ok(UpdateOutcome::Continue);
+    }
+    let Some(asset_name) = standalone_asset_name() else {
+        return Err(format!(
+            "RustBook {} is available, but there is no desktop download for this platform.",
+            latest.tag
+        ));
+    };
+    let Some(asset_url) = latest.asset_url(asset_name) else {
+        return Err(format!(
+            "RustBook {} is available, but its release is missing {asset_name}.",
+            latest.tag
+        ));
+    };
+    let question = format!(
+        "RustBook {} is available (you have v{}). Update now?",
+        latest.tag,
+        env!("CARGO_PKG_VERSION")
+    );
+    if !prompt_yes_no(&question) {
+        return Ok(UpdateOutcome::Continue);
+    }
+
+    println!("Downloading RustBook {}...", latest.tag);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|error| format!("Could not prepare the download: {error}"))?;
+    let response = client
+        .get(asset_url)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .send()
+        .await
+        .map_err(|error| format!("Could not download the update: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Could not download the update (HTTP {}).", response.status()));
+    }
+    let bytes = response.bytes().await.map_err(|error| format!("Could not read the update download: {error}"))?;
+
+    install_standalone_update(&bytes)?;
+    println!("Update ready. RustBook is restarting...");
+    Ok(UpdateOutcome::Restarting)
+}
+
+fn install_standalone_update(bytes: &[u8]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| format!("Could not find this RustBook executable: {error}"))?;
+
+    #[cfg(windows)]
+    {
+        let temp = std::env::temp_dir().join(format!("rustbook-update-{}.exe", std::process::id()));
+        fs::write(&temp, bytes).map_err(|error| format!("Could not save the update: {error}"))?;
+        let script = std::env::temp_dir().join(format!("rustbook-update-{}.ps1", std::process::id()));
+        let body = format!(
+            r#"$ErrorActionPreference = 'Stop'
+while (Get-Process -Id __PID__ -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}
+Move-Item -LiteralPath {new} -Destination {exe} -Force
+Start-Process -FilePath {exe}
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+"#,
+            new = ps_quote(&temp.to_string_lossy()),
+            exe = ps_quote(&exe.to_string_lossy()),
+        )
+        .replace("__PID__", &std::process::id().to_string());
+        fs::write(&script, body).map_err(|error| format!("Could not write update script: {error}"))?;
+        spawn_helper(&script)?;
+        return Ok(());
+    }
+
+    #[cfg(not(windows))]
+    {
+        let file_name = exe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
+        let temp = exe.with_file_name(format!(".{file_name}.update-{}", std::process::id()));
+        fs::write(&temp, bytes).map_err(|error| format!("Could not save the update: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&temp).map_err(|error| format!("Could not inspect the update: {error}"))?.permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&temp, permissions).map_err(|error| format!("Could not make the update executable: {error}"))?;
+        }
+        fs::rename(&temp, &exe).map_err(|error| format!("Could not replace the RustBook executable: {error}"))?;
+        Command::new(&exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|error| format!("Could not restart RustBook: {error}"))?;
+        Ok(())
+    }
 }
 
 struct ReleaseInfo {
@@ -405,6 +536,21 @@ fn spawn_helper(script: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn restart_binary_name() -> String {
+    let name = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let base = name.strip_suffix(".exe").unwrap_or(&name);
+    if matches!(base, "rustbook" | "rustbook-share" | "rustbook-server") {
+        name
+    } else if cfg!(windows) {
+        "rustbook-share.exe".to_string()
+    } else {
+        "rustbook-share".to_string()
+    }
+}
+
 fn release_update_script(root: &Path) -> String {
     let template = if cfg!(windows) {
         r#"$ErrorActionPreference = 'Stop'
@@ -423,7 +569,7 @@ Write-Host 'Applying RustBook update...'
 Copy-Tree $staging $root
 Remove-Item -LiteralPath $staging -Recurse -Force
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-& (Join-Path $root 'rustbook-share.exe')
+& (Join-Path $root '__BIN__')
 "#
     } else {
         r#"#!/bin/sh
@@ -435,12 +581,13 @@ echo "Applying RustBook update..."
 cp -R '.rustbook-update-staging/.' .
 rm -rf '.rustbook-update-staging'
 rm -f "$0"
-exec './rustbook-share'
+exec './__BIN__'
 "#
     };
     template
         .replace("__ROOT__", &shell_quote(root))
         .replace("__PID__", &std::process::id().to_string())
+        .replace("__BIN__", &restart_binary_name())
 }
 
 fn source_update_script(root: &Path) -> String {
@@ -456,9 +603,9 @@ cargo build --release -p rustbook-web --target wasm32-unknown-unknown
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 wasm-bindgen --target web --out-dir public\pkg --out-name rustbook_web target\wasm32-unknown-unknown\release\rustbook_web.wasm
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-cargo build --release -p rustbook-server -p rustbook-share
+cargo build --release -p rustbook-server -p rustbook-share -p rustbook
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& .\target\release\rustbook-share.exe
+& .\target\release\__BIN__
 "#
     } else {
         r#"#!/bin/sh
@@ -470,13 +617,14 @@ echo "Updating RustBook from GitHub..."
 git pull --ff-only
 cargo build --release -p rustbook-web --target wasm32-unknown-unknown
 wasm-bindgen --target web --out-dir public/pkg --out-name rustbook_web target/wasm32-unknown-unknown/release/rustbook_web.wasm
-cargo build --release -p rustbook-server -p rustbook-share
-exec ./target/release/rustbook-share
+cargo build --release -p rustbook-server -p rustbook-share -p rustbook
+exec ./target/release/__BIN__
 "#
     };
     template
         .replace("__ROOT__", &shell_quote(root))
         .replace("__PID__", &std::process::id().to_string())
+        .replace("__BIN__", &restart_binary_name())
 }
 
 #[cfg(windows)]
@@ -532,6 +680,13 @@ mod tests {
     }
 
     #[test]
+    fn chooses_a_platform_standalone_asset() {
+        if let Some(name) = standalone_asset_name() {
+            assert!(name.starts_with("rustbook-"));
+        }
+    }
+
+    #[test]
     fn chooses_a_platform_asset() {
         if let Some(name) = platform_asset_name() {
             assert!(name.starts_with("rustbook-"));
@@ -544,6 +699,11 @@ mod tests {
         let script = release_update_script(root);
         assert!(!script.contains("__ROOT__"));
         assert!(!script.contains("__PID__"));
+        assert!(!script.contains("__BIN__"));
         assert!(script.contains("RustBook"));
+        let source = source_update_script(root);
+        assert!(!source.contains("__ROOT__"));
+        assert!(!source.contains("__PID__"));
+        assert!(!source.contains("__BIN__"));
     }
 }
