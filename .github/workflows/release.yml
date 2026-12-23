@@ -56,7 +56,8 @@ jobs:
         shell: bash
         run: |
           set -eu
-          folder="dist/rustbook-${{ matrix.name }}"
+          mkdir -p dist stage
+          folder="stage/rustbook-${{ matrix.name }}"
           mkdir -p "$folder"
           cp "target/release/rustbook-server${{ matrix.bin_ext }}" "$folder/"
           cp "target/release/rustbook-share${{ matrix.bin_ext }}" "$folder/"
@@ -64,7 +65,8 @@ jobs:
           cp -R public assets "$folder/"
           cp README.md LICENSE "$folder/"
           # Standalone single-file desktop app, downloadable and runnable on
-          # its own (rustbook-windows-x64.exe on Windows).
+          # its own (rustbook-windows-x64.exe on Windows). Kept in dist/ as a
+          # plain file so it cannot collide with the archive staging folder.
           cp "target/release/rustbook${{ matrix.bin_ext }}" "dist/rustbook-${{ matrix.name }}${{ matrix.bin_ext }}"
 
       - name: Package (Windows)
@@ -72,12 +74,12 @@ jobs:
         shell: pwsh
         run: |
           $folder = "rustbook-${{ matrix.name }}"
-          Compress-Archive -Path "dist/$folder" -DestinationPath "dist/$folder.zip"
+          Compress-Archive -Path "stage/$folder" -DestinationPath "dist/$folder.zip"
 
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
-        run: tar -czf "dist/rustbook-${{ matrix.name }}.tar.gz" -C dist "rustbook-${{ matrix.name }}"
+        run: tar -czf "dist/rustbook-${{ matrix.name }}.tar.gz" -C stage "rustbook-${{ matrix.name }}"
 
       - uses: actions/upload-artifact@v4
         with:
