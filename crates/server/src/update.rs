@@ -94,7 +94,7 @@ fn platform_asset_name() -> Option<&'static str> {
 pub fn standalone_asset_name() -> Option<&'static str> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        return Some("rustbook-windows-x64.exe");
+        return Some("RustBook.exe");
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -633,7 +633,7 @@ fn restart_binary_name() -> String {
         .and_then(|exe| exe.file_name().map(|name| name.to_string_lossy().into_owned()))
         .unwrap_or_default();
     let base = name.strip_suffix(".exe").unwrap_or(&name);
-    if matches!(base, "rustbook" | "rustbook-share" | "rustbook-server") {
+    if matches!(base, "RustBook" | "rustbook" | "rustbook-share" | "rustbook-server") {
         name
     } else if cfg!(windows) {
         "rustbook-share.exe".to_string()
@@ -773,7 +773,7 @@ mod tests {
     #[test]
     fn chooses_a_platform_standalone_asset() {
         if let Some(name) = standalone_asset_name() {
-            assert!(name.starts_with("rustbook-"));
+            assert!(name == "RustBook.exe" || name.starts_with("rustbook-"));
         }
     }
 

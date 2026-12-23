@@ -960,5 +960,13 @@ svg { display: block; }
   .dock-btn { min-width: 44px; padding: 0 10px; }
   .fmt-bar { width: min(292px, calc(100vw - 16px)); }
   .editor-wrap { padding-bottom: 120px; }
+  /* While editing on a phone, leave almost a full screen of scroll room
+     below the note. Typing near the bottom then never traps the new line
+     behind the keyboard: swiping down can bring it all the way to the top
+     of the screen. */
+  .editor-wrap:focus-within {
+    padding-bottom: max(120px, calc(100vh - 90px));
+    padding-bottom: max(120px, calc(100dvh - 90px));
+  }
   .rt-title { font-size: 26px; }
 }

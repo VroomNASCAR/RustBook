@@ -1,7 +1,7 @@
 .PHONY: build build-web build-server build-desktop test start share desktop clean
 
 # Build everything: the WebAssembly app and the native binaries, including the
-# single-file desktop executable (target/release/rustbook, .exe on Windows).
+# single-file desktop executable (target/release/RustBook, RustBook.exe on Windows).
 build: build-web build-server build-desktop
 
 # Compile the browser app (Rust → WASM) and generate its JS glue in public/pkg/.

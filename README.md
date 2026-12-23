@@ -26,16 +26,16 @@ Prebuilt files are attached to each
 
 | Platform | Single-file desktop app | Archive |
 | --- | --- | --- |
-| Windows (x64) | `rustbook-windows-x64.exe` | `rustbook-windows-x64.zip` |
+| Windows (x64) | `RustBook.exe` | `rustbook-windows-x64.zip` |
 | macOS (Apple silicon) | `rustbook-macos-arm64` | `rustbook-macos-arm64.tar.gz` |
 | macOS (Intel) | `rustbook-macos-x64` | `rustbook-macos-x64.tar.gz` |
 | Linux (x64) | `rustbook-linux-x64` | `rustbook-linux-x64.tar.gz` |
 
-**Just want to run it?** Download the single-file app for your platform (on Windows that is the
-`.exe`), put it anywhere you like — such as your Desktop — and run it. It has the server, browser app
-and assets built in, so you do not need Rust, `cargo`, or a terminal. It starts RustBook, opens your
-saved notebook in your browser, and uses [ngrok](https://ngrok.com/download) for the public share link
-when ngrok is installed:
+**Just want to run it?** Download the single-file app for your platform (on Windows that is
+`RustBook.exe`), put it anywhere you like — such as your Desktop — and run it. It has the server, the
+RustBook app and assets built in, so you do not need Rust, `cargo`, or a terminal. It starts RustBook
+in its own desktop window (not a browser tab), uses the RustBook logo as the app icon, and uses
+[ngrok](https://ngrok.com/download) for the public share link when ngrok is installed:
 
 ```bash
 ngrok config add-authtoken <your-ngrok-token>
@@ -46,11 +46,12 @@ On macOS / Linux, mark the downloaded file executable once:
 `xattr -dr com.apple.quarantine rustbook-macos-arm64`). On Windows, SmartScreen may ask you to confirm
 running an app downloaded from the internet.
 
-The archives contain `rustbook-share`, `rustbook-server` and `rustbook` together with `public/` and
-`assets/`. Run `rustbook-share` (or `rustbook`) from the extracted folder:
+The archives contain `rustbook-share`, `rustbook-server` and the windowed desktop app (`RustBook.exe`
+on Windows, `RustBook` elsewhere) together with `public/` and `assets/`. Run `rustbook-share` (or
+`RustBook`) from the extracted folder:
 
-- **Windows (PowerShell):** `.\rustbook-share.exe` (or `.\rustbook.exe`)
-- **macOS / Linux:** `./rustbook-share` (or `./rustbook`)
+- **Windows (PowerShell):** `.\rustbook-share.exe` (or `.\RustBook.exe`)
+- **macOS / Linux:** `./rustbook-share` (or `./RustBook`)
 
 ### Where your notebooks are saved
 
@@ -63,7 +64,7 @@ folder you run `cargo run` from:
 | macOS | `~/Library/Application Support/RustBook/data` |
 | Linux | `$XDG_DATA_HOME/rustbook/data` (usually `~/.local/share/rustbook/data`) |
 
-Set `RUSTBOOK_DATA_DIR` (or pass `--data-dir <folder>` to `rustbook`) to choose another folder.
+Set `RUSTBOOK_DATA_DIR` (or pass `--data-dir <folder>` to `RustBook`) to choose another folder.
 
 If you already have an older `data/` folder in a RustBook checkout or extracted release, RustBook
 automatically copies those notebooks into the notes folder on startup — **your existing saved notebook
@@ -127,7 +128,7 @@ sync live. Leave the command running while you want the notebook reachable; pres
 is imported automatically without deleting it. To build the single-file desktop executable locally:
 
 ```bash
-make build-desktop   # target/release/rustbook (target/release/rustbook.exe on Windows)
+make build-desktop   # target/release/RustBook (target/release/RustBook.exe on Windows)
 # or: cargo run --release -p rustbook
 ```
 
@@ -166,21 +167,22 @@ If `ngrok` is not recognized afterwards, reopen PowerShell.
 ### 2. Get RustBook and run it
 
 **Option A — prebuilt single-file app (no Rust needed):** download
-`rustbook-windows-x64.exe` from the
+`RustBook.exe` from the
 [latest release](https://github.com/VroomNASCAR/RustBook/releases/latest), put it on your Desktop (or
 anywhere else), and double-click it — or run it from PowerShell:
 
 ```powershell
-.\rustbook-windows-x64.exe
+.\RustBook.exe
 ```
 
-It opens RustBook in your browser and saves notes in `%APPDATA%\RustBook\data`. An existing `data\`
-folder from a `cargo run` checkout is imported automatically. On Windows it runs windowless, so no
-terminal stays open; if you need to stop it, end RustBook in Task Manager. When a newer release is
-available, the single-file app asks whether to update, downloads it, replaces itself and restarts.
+It opens RustBook in its own native window (with the RustBook logo as its icon) and saves notes in
+`%APPDATA%\RustBook\data`. An existing `data\` folder from a `cargo run` checkout is imported
+automatically. No console window stays open; close the RustBook window to stop it. When a newer
+release is available, the single-file app asks whether to update, downloads it, replaces itself and
+restarts.
 
 Prefer the folder install? Download `rustbook-windows-x64.zip`, unzip it, open PowerShell in the
-extracted `rustbook-windows-x64` folder, and run `.\rustbook-share.exe` (or `.\rustbook.exe`).
+extracted `rustbook-windows-x64` folder, and run `.\rustbook-share.exe` (or `.\RustBook.exe`).
 
 **Option B — build from source:** install the Rust toolchain and build tools once:
 
@@ -296,8 +298,8 @@ On iPhone you can add the page to your Home Screen; on desktop you can install i
 ## Development
 
 ```bash
-make build          # compile the WebAssembly app and all native binaries, including `rustbook`
-make build-desktop  # only the single-file desktop app (target/release/rustbook)
+make build          # compile the WebAssembly app and all native binaries, including `RustBook`
+make build-desktop  # only the single-file desktop app (target/release/RustBook)
 make test           # cargo test --workspace
 make start          # local server only
 make share          # server + public ngrok tunnel
@@ -324,8 +326,9 @@ Layout:
 - `crates/server/` – HTTP + SSE server (axum/tokio), JSON API, static files
 - `crates/web/` – browser app compiled to WebAssembly (wasm-bindgen + web-sys)
 - `crates/share/` – starts the server and the ngrok tunnel (macOS, Linux, Windows)
-- `crates/desktop/` – single-file desktop app (`rustbook`, `.exe` on Windows): embeds the web app and
-  assets, opens your saved notebook in the browser, and shares the persistent notes folder
+- `crates/desktop/` – single-file desktop app (`RustBook`, `RustBook.exe` on Windows): embeds the
+  web app and assets, opens your saved notebook in a native window with the RustBook icon, and shares
+  the persistent notes folder
 - `public/` – static assets: HTML, styles, manifest, service worker, `boot.js`, icons, and the
   compiled WebAssembly bundle in `public/pkg/` (generated, gitignored)
 - `assets/` – logo, banner, and source images used by the README

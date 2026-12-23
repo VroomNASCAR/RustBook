@@ -21,18 +21,22 @@ jobs:
             name: windows-x64
             bin_ext: .exe
             archive: zip
+            standalone: RustBook.exe
           - os: macos-15
             name: macos-arm64
             bin_ext: ""
             archive: tar.gz
+            standalone: rustbook-macos-arm64
           - os: macos-15-intel
             name: macos-x64
             bin_ext: ""
             archive: tar.gz
+            standalone: rustbook-macos-x64
           - os: ubuntu-latest
             name: linux-x64
             bin_ext: ""
             archive: tar.gz
+            standalone: rustbook-linux-x64
     steps:
       - uses: actions/checkout@v4
 
@@ -44,6 +48,12 @@ jobs:
 
       - name: Install wasm-bindgen-cli
         run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+
+      - name: Install Linux desktop dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
 
       - name: Build web app
         shell: bash
@@ -61,13 +71,13 @@ jobs:
           mkdir -p "$folder"
           cp "target/release/rustbook-server${{ matrix.bin_ext }}" "$folder/"
           cp "target/release/rustbook-share${{ matrix.bin_ext }}" "$folder/"
-          cp "target/release/rustbook${{ matrix.bin_ext }}" "$folder/"
+          cp "target/release/RustBook${{ matrix.bin_ext }}" "$folder/"
           cp -R public assets "$folder/"
           cp README.md LICENSE "$folder/"
           # Standalone single-file desktop app, downloadable and runnable on
-          # its own (rustbook-windows-x64.exe on Windows). Kept in dist/ as a
-          # plain file so it cannot collide with the archive staging folder.
-          cp "target/release/rustbook${{ matrix.bin_ext }}" "dist/rustbook-${{ matrix.name }}${{ matrix.bin_ext }}"
+          # its own (RustBook.exe on Windows). Kept in dist/ as a plain file so
+          # it cannot collide with the archive staging folder.
+          cp "target/release/RustBook${{ matrix.bin_ext }}" "dist/${{ matrix.standalone }}"
 
       - name: Package (Windows)
         if: matrix.archive == 'zip'
@@ -86,7 +96,7 @@ jobs:
           name: rustbook-${{ matrix.name }}
           path: |
             dist/rustbook-${{ matrix.name }}.${{ matrix.archive }}
-            dist/rustbook-${{ matrix.name }}${{ matrix.bin_ext }}
+            dist/${{ matrix.standalone }}
 
   release:
     name: Publish GitHub release

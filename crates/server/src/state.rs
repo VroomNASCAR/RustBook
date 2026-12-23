@@ -181,8 +181,17 @@ fn looks_like_rustbook_root(dir: &Path) -> bool {
         }
     }
     if dir.join("public").join("index.html").is_file() {
-        return ["rustbook-share", "rustbook-share.exe", "rustbook-server", "rustbook-server.exe", "rustbook", "rustbook.exe"]
-            .iter()
+        return [
+            "rustbook-share",
+            "rustbook-share.exe",
+            "rustbook-server",
+            "rustbook-server.exe",
+            "RustBook",
+            "RustBook.exe",
+            "rustbook",
+            "rustbook.exe",
+        ]
+        .iter()
             .any(|name| dir.join(name).is_file());
     }
     false
