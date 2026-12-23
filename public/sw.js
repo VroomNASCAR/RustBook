@@ -1,4 +1,4 @@
-const CACHE = 'rustbook-shell-v8';
+const CACHE = 'rustbook-shell-v9';
 const SHELL = [
   '/',
   '/index.html',
@@ -12,6 +12,8 @@ const SHELL = [
   '/icons/icon-512.png',
   '/icons/icon-maskable-512.png',
   '/icons/apple-touch-icon.png',
+  '/apple-touch-icon.png',
+  '/apple-touch-icon-precomposed.png',
   '/icons/favicon-32.png',
 ];
 

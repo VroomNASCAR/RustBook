@@ -194,6 +194,57 @@ async fn static_files_send_security_headers_and_csp_for_html() {
 }
 
 #[tokio::test]
+async fn manifest_and_index_scope_home_screen_installs_to_the_notebook() {
+    with_server(|base| async move {
+        let client = reqwest::Client::new();
+        let space = "abcdefghijklmnopqrstuvwx";
+
+        let manifest: Value = client
+            .get(format!("{base}/manifest.webmanifest?space={space}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(manifest["start_url"], format!("/?space={space}"));
+        assert_eq!(manifest["id"], format!("/?space={space}"));
+        assert_eq!(manifest["scope"], "/");
+        let icons = manifest["icons"].as_array().unwrap();
+        assert!(icons.iter().any(|icon| icon["src"] == "/icons/apple-touch-icon.png"));
+
+        let plain: Value = client
+            .get(format!("{base}/manifest.webmanifest"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plain["start_url"], "/");
+
+        let bad: Value = client
+            .get(format!("{base}/manifest.webmanifest?space=bad"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bad["start_url"], "/");
+
+        let page = client.get(format!("{base}/?space={space}")).send().await.unwrap().text().await.unwrap();
+        assert!(page.contains(&format!(r#"href="/manifest.webmanifest?space={space}""#)));
+        assert!(page.contains(r#"rel="apple-touch-icon""#));
+
+        let root_icon = client.get(format!("{base}/apple-touch-icon.png")).send().await.unwrap();
+        assert_eq!(root_icon.status(), 200);
+        assert_eq!(root_icon.headers().get("content-type").unwrap(), "image/png");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn path_traversal_is_rejected() {
     with_server(|base| async move {
         let client = reqwest::Client::new();

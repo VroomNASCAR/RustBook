@@ -1822,9 +1822,16 @@ fn install_app_action() {
 }
 
 fn replace_url_space(space_id: &str) {
-    let url = format!("/?space={}", dom::encode_component(space_id));
+    let encoded = dom::encode_component(space_id);
+    let url = format!("/?space={encoded}");
     if let Ok(history) = dom::window().history() {
         let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&url));
+    }
+    // Keep the manifest scoped to this notebook so "Add to Home Screen"
+    // opens the notebook the user was viewing, not a fresh one.
+    let manifest = format!("/manifest.webmanifest?space={encoded}");
+    if let Some(link) = dom::query("link[rel=\"manifest\"]") {
+        let _ = link.set_attribute("href", &manifest);
     }
 }
 
@@ -1886,9 +1893,7 @@ fn boot() {
     };
     with_app(|app| app.space_id = Some(candidate.clone()));
     dom::storage_set("rustbook.spaceId", &candidate);
-    if url_space.is_some() {
-        replace_url_space(&candidate);
-    }
+    replace_url_space(&candidate);
     with_app(|app| app.start_engine());
     run_pending_starts();
 }

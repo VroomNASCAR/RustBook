@@ -114,6 +114,28 @@ pub fn public_response(file: &FileData, head_only: bool) -> Response {
     builder.body(body).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Rewrite the manifest so a Home Screen install opens `space_id` instead of
+/// the bare origin. The space id must already be validated by the caller.
+pub fn manifest_for_space(data: &[u8], space_id: &str) -> Option<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(data).ok()?;
+    let object = value.as_object_mut()?;
+    let start = format!("/?space={space_id}");
+    object.insert("id".to_string(), serde_json::Value::String(start.clone()));
+    object.insert("start_url".to_string(), serde_json::Value::String(start));
+    serde_json::to_vec_pretty(&value).ok()
+}
+
+/// Point the manifest `<link>` in an HTML shell at the space-specific manifest.
+pub fn html_for_space(data: &[u8], space_id: &str) -> Option<Vec<u8>> {
+    let html = std::str::from_utf8(data).ok()?;
+    let plain = r#"href="/manifest.webmanifest""#;
+    if !html.contains(plain) {
+        return None;
+    }
+    let scoped = format!(r#"href="/manifest.webmanifest?space={space_id}""#);
+    Some(html.replacen(plain, &scoped, 1).into_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +155,26 @@ mod tests {
         assert_eq!(safe_join(base, "/index.html:stream"), None);
         assert_eq!(safe_join(base, "/"), None);
         assert_eq!(safe_join(base, "/a/./b"), Some(PathBuf::from("/srv/public/a/b")));
+    }
+
+    #[test]
+    fn manifest_can_be_scoped_to_a_space_for_home_screen_installs() {
+        let base = br#"{"name":"RustBook","id":"/","start_url":"/","scope":"/"}"#;
+        let scoped = manifest_for_space(base, "abcdefghijklmnopqrstuvwx").expect("manifest patched");
+        let value: serde_json::Value = serde_json::from_slice(&scoped).unwrap();
+        assert_eq!(value["id"], "/?space=abcdefghijklmnopqrstuvwx");
+        assert_eq!(value["start_url"], "/?space=abcdefghijklmnopqrstuvwx");
+        assert_eq!(value["scope"], "/");
+        assert!(manifest_for_space(b"not json", "abcdefghijklmnopqrstuvwx").is_none());
+    }
+
+    #[test]
+    fn html_manifest_link_can_be_scoped_to_a_space() {
+        let html = br#"<link rel="manifest" href="/manifest.webmanifest">"#;
+        let scoped = html_for_space(html, "abcdefghijklmnopqrstuvwx").expect("html patched");
+        let text = String::from_utf8(scoped).unwrap();
+        assert!(text.contains(r#"href="/manifest.webmanifest?space=abcdefghijklmnopqrstuvwx""#));
+        assert!(!text.contains(r#"href="/manifest.webmanifest""#));
     }
 
     #[test]

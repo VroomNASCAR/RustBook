@@ -411,9 +411,25 @@ fn response_or_404() -> Response {
     text_response(404, "Not found.")
 }
 
+/// Decode one query-string parameter (`?name=value`).
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let Ok(key) = percent_encoding::percent_decode_str(key).decode_utf8() else { continue };
+        if key == name {
+            return percent_encoding::percent_decode_str(value).decode_utf8().ok().map(|value| value.into_owned());
+        }
+    }
+    None
+}
+
 async fn serve_public(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let method = req.method().clone();
     let pathname = req.uri().path().to_string();
+    let space = query_param(req.uri().query().unwrap_or(""), "space").filter(|id| valid_space_id(id));
 
     let target = if pathname == "/" { "/index.html" } else { pathname.as_str() };
     let decoded = match percent_encoding::percent_decode_str(target).decode_utf8() {
@@ -429,9 +445,20 @@ async fn serve_public(State(state): State<Arc<AppState>>, req: Request) -> Respo
         return text_response(405, "Method not allowed.");
     }
 
-    let Some(file) = static_files::load_file(&file_path).await else {
+    let Some(mut file) = static_files::load_file(&file_path).await else {
         return text_response(404, "Not found.");
     };
+    if let Some(space_id) = &space {
+        if pathname == "/" || pathname == "/index.html" {
+            if let Some(html) = static_files::html_for_space(&file.data, space_id) {
+                file.data = html;
+            }
+        } else if pathname == "/manifest.webmanifest" {
+            if let Some(manifest) = static_files::manifest_for_space(&file.data, space_id) {
+                file.data = manifest;
+            }
+        }
+    }
     static_files::public_response(&file, method == Method::HEAD)
 }
 
