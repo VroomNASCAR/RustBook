@@ -377,7 +377,17 @@ async fn space_events(
 async fn api_info(State(state): State<Arc<AppState>>) -> Response {
     let lan_urls = lan_urls(state.port.load(Ordering::Relaxed));
     let public_url = sse::public_url(&state).await;
-    json_response(200, &json!({ "lanUrls": lan_urls, "publicUrl": public_url }))
+    json_response(
+        200,
+        &json!({
+            "lanUrls": lan_urls,
+            "publicUrl": public_url,
+            // Lets the desktop app tell which build is serving this port so a
+            // newly launched executable can replace a stale background server.
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+        }),
+    )
 }
 
 /// Addresses other devices on the same network can use to reach this server.

@@ -176,7 +176,8 @@ anywhere else), and double-click it — or run it from PowerShell:
 
 It opens RustBook in your browser and saves notes in `%APPDATA%\RustBook\data`. An existing `data\`
 folder from a `cargo run` checkout is imported automatically. On Windows it runs windowless, so no
-terminal stays open; if you need to stop it, end RustBook in Task Manager.
+terminal stays open; if you need to stop it, end RustBook in Task Manager. When a newer release is
+available, the single-file app asks whether to update, downloads it, replaces itself and restarts.
 
 Prefer the folder install? Download `rustbook-windows-x64.zip`, unzip it, open PowerShell in the
 extracted `rustbook-windows-x64` folder, and run `.\rustbook-share.exe` (or `.\rustbook.exe`).

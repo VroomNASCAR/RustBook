@@ -307,6 +307,8 @@ async fn unknown_notebook_and_seed_flag() {
         let info: Value = client.get(format!("{base}/api/info")).send().await.unwrap().json().await.unwrap();
         assert!(info["lanUrls"].is_array());
         assert!(info["publicUrl"].is_string());
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+        assert!(info["pid"].is_u64());
 
         // Cross-site form posts (which carry a non-JSON Content-Type) cannot create notebooks.
         let form = client

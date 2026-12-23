@@ -174,15 +174,108 @@ fn package_install(root: &Path) -> bool {
         .any(|name| root.join(name).is_file())
 }
 
-async fn server_is_up(port: &str) -> bool {
-    let client = match reqwest::Client::builder().timeout(Duration::from_millis(1000)).build() {
-        Ok(client) => client,
-        Err(_) => return false,
-    };
-    match client.get(format!("http://127.0.0.1:{port}/api/info")).send().await {
-        Ok(response) => response.status().is_success(),
-        Err(_) => false,
+struct ServerInfo {
+    version: Option<String>,
+    pid: Option<u32>,
+}
+
+async fn running_server(port: &str) -> Option<ServerInfo> {
+    let client = reqwest::Client::builder().timeout(Duration::from_millis(1000)).build().ok()?;
+    let response = client.get(format!("http://127.0.0.1:{port}/api/info")).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
     }
+    let value: serde_json::Value = response.json().await.ok()?;
+    Some(ServerInfo {
+        version: value.get("version").and_then(serde_json::Value::as_str).map(str::to_owned),
+        pid: value
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok()),
+    })
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn kill_port_listener(port: u16) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = format!(
+            "$listeners = @(Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique); foreach ($owner in $listeners) {{ Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue }}"
+        );
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(output) = Command::new("lsof")
+            .args(["-ti", &format!("tcp:{port}"), "-sTCP:LISTEN"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if let Ok(pid) = line.trim().parse::<i32>() {
+                    let _ = Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+}
+
+async fn stop_server_instance(port: u16, pid: Option<u32>) -> bool {
+    if let Some(pid) = pid {
+        kill_pid(pid);
+    }
+    for _ in 0..20 {
+        if running_server(&port.to_string()).await.is_none() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    kill_port_listener(port);
+    for _ in 0..30 {
+        if running_server(&port.to_string()).await.is_none() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
 }
 
 fn notebook_url(port: u16, data_dir: &Path) -> String {
@@ -287,27 +380,42 @@ async fn main() {
     // from Explorer has no inherited stdout handle, so its terminal check is
     // false even though it should open the browser.
     let should_open = !no_open && (std::io::stdout().is_terminal() || launched_without_stdout());
-    let already_running = server_is_up(&port).await;
+    let numeric_port: u16 = port.parse().unwrap_or(3000);
+    let mut running = running_server(&port).await;
+    let already_running = running.is_some();
 
-    if !already_running {
-        let update_result = if update::is_source_checkout(&root) || package_install(&root) {
-            update::maybe_update(&root).await
-        } else {
-            update::maybe_update_standalone().await
-        };
-        match update_result {
-            Ok(UpdateOutcome::Continue) => {}
-            Ok(UpdateOutcome::Restarting) => return,
-            Err(error) => errln!("Skipping update check: {error}"),
+    // Standalone builds always ask about updates, even when an older hidden
+    // background server is still running, so an old exe can update itself.
+    let is_standalone = !update::is_source_checkout(&root) && !package_install(&root);
+    let update_result = if is_standalone {
+        update::maybe_update_standalone_with(if already_running { Some(numeric_port) } else { None }).await
+    } else if already_running {
+        Ok(UpdateOutcome::Continue)
+    } else {
+        update::maybe_update(&root).await
+    };
+    match update_result {
+        Ok(UpdateOutcome::Continue) => {}
+        Ok(UpdateOutcome::Restarting) => return,
+        Err(error) => errln!("Skipping update check: {error}"),
+    }
+
+    // If the process serving this port is a different version (for example an
+    // old windowless exe that kept running after a manual replacement), stop
+    // it and start this binary's server instead of opening stale UI.
+    if let Some(server) = &running {
+        if server.version.as_deref() != Some(env!("CARGO_PKG_VERSION")) {
+            if stop_server_instance(numeric_port, server.pid).await {
+                running = None;
+            }
         }
     }
 
     let mut options = ServerOptions::for_app_root(&root);
     let data_dir = options.data_dir.clone();
-    let numeric_port: u16 = port.parse().unwrap_or(3000);
     options.port = numeric_port;
 
-    if already_running {
+    if running.is_some() {
         let url = notebook_url(numeric_port, &data_dir);
         outln!("RustBook is already running on port {port}.");
         outln!("Notes are saved in: {}", data_dir.display());

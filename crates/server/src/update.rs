@@ -134,6 +134,53 @@ fn prompt_yes_no(question: &str) -> bool {
     read_yes_no(stdin.lock(), stdout.lock(), question).unwrap_or(false)
 }
 
+#[cfg(windows)]
+fn windows_confirm(question: &str) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    }
+
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONQUESTION: u32 = 0x0000_0020;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    const MB_TOPMOST: u32 = 0x0004_0000;
+    const IDYES: i32 = 6;
+    let wide = |text: &str| -> Vec<u16> {
+        OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let text = wide(question);
+    let caption = wide("RustBook");
+    // The windowless Windows build has no terminal to type into, so ask with
+    // a native message box instead.
+    let answer = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+    answer == IDYES
+}
+
+fn standalone_prompt(question: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        // Double-clicked GUI builds have no stdout handle; use a message box.
+        // A redirected/piped handle (tests, scripts) keeps the terminal prompt.
+        let handle = std::io::stdout().as_raw_handle();
+        if handle.is_null() || handle as isize == -1 {
+            return windows_confirm(question);
+        }
+    }
+    prompt_yes_no(question)
+}
+
 async fn check_source_update(root: &Path) -> Result<UpdateOutcome, String> {
     let local = git_output(root, &["rev-parse", "HEAD"])?;
     let remote_line = git_output(root, &["ls-remote", "origin", "refs/heads/main"])?;
@@ -203,7 +250,7 @@ async fn check_release_update(root: &Path) -> Result<UpdateOutcome, String> {
         latest.tag,
         env!("CARGO_PKG_VERSION")
     );
-    if !prompt_yes_no(&question) {
+    if !standalone_prompt(&question) {
         return Ok(UpdateOutcome::Continue);
     }
 
@@ -252,6 +299,12 @@ async fn check_release_update(root: &Path) -> Result<UpdateOutcome, String> {
 /// asset, then restart it. Used when the app runs on its own (for example
 /// `RustBook.exe` on the Desktop) instead of inside an extracted release folder.
 pub async fn maybe_update_standalone() -> Result<UpdateOutcome, String> {
+    maybe_update_standalone_with(None).await
+}
+
+/// Like [`maybe_update_standalone`], but also stops an already-running
+/// background server listening on `stop_port` before replacing the executable.
+pub async fn maybe_update_standalone_with(stop_port: Option<u16>) -> Result<UpdateOutcome, String> {
     if skip_update_check() {
         return Ok(UpdateOutcome::Continue);
     }
@@ -302,12 +355,32 @@ pub async fn maybe_update_standalone() -> Result<UpdateOutcome, String> {
     }
     let bytes = response.bytes().await.map_err(|error| format!("Could not read the update download: {error}"))?;
 
-    install_standalone_update(&bytes)?;
+    install_standalone_update(&bytes, stop_port)?;
     println!("Update ready. RustBook is restarting...");
     Ok(UpdateOutcome::Restarting)
 }
 
-fn install_standalone_update(bytes: &[u8]) -> Result<(), String> {
+#[cfg(not(windows))]
+fn stop_listener_on_port(port: u16) {
+    let output = Command::new("lsof")
+        .args(["-ti", &format!("tcp:{port}"), "-sTCP:LISTEN"])
+        .output();
+    let Ok(output) = output else {
+        return;
+    };
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Ok(pid) = line.trim().parse::<i32>() {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn install_standalone_update(bytes: &[u8], stop_port: Option<u16>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| format!("Could not find this RustBook executable: {error}"))?;
 
     #[cfg(windows)]
@@ -317,7 +390,16 @@ fn install_standalone_update(bytes: &[u8]) -> Result<(), String> {
         let script = std::env::temp_dir().join(format!("rustbook-update-{}.ps1", std::process::id()));
         let body = format!(
             r#"$ErrorActionPreference = 'Stop'
+$old = @()
+if (__PORT__ -gt 0) {{
+  $old = @(Get-NetTCPConnection -LocalPort __PORT__ -State Listen -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty OwningProcess -Unique)
+  foreach ($owner in $old) {{ Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue }}
+}}
 while (Get-Process -Id __PID__ -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}
+foreach ($owner in $old) {{
+  while (Get-Process -Id $owner -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 100 }}
+}}
 Move-Item -LiteralPath {new} -Destination {exe} -Force
 Start-Process -FilePath {exe}
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
@@ -325,7 +407,8 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
             new = ps_quote(&temp.to_string_lossy()),
             exe = ps_quote(&exe.to_string_lossy()),
         )
-        .replace("__PID__", &std::process::id().to_string());
+        .replace("__PID__", &std::process::id().to_string())
+        .replace("__PORT__", &stop_port.unwrap_or(0).to_string());
         fs::write(&script, body).map_err(|error| format!("Could not write update script: {error}"))?;
         spawn_helper(&script)?;
         return Ok(());
@@ -333,6 +416,9 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 
     #[cfg(not(windows))]
     {
+        if let Some(port) = stop_port {
+            stop_listener_on_port(port);
+        }
         let file_name = exe
             .file_name()
             .and_then(|name| name.to_str())
@@ -517,8 +603,13 @@ fn helper_extension() -> &'static str {
 fn spawn_helper(script: &Path) -> Result<(), String> {
     #[cfg(windows)]
     let mut command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut command = Command::new("powershell");
-        command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script);
+        command
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+            .arg(script)
+            .creation_flags(CREATE_NO_WINDOW);
         command
     };
     #[cfg(not(windows))]
@@ -529,8 +620,8 @@ fn spawn_helper(script: &Path) -> Result<(), String> {
     };
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("Could not start the update helper: {error}"))?;
     Ok(())
