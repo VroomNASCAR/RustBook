@@ -1,12 +1,12 @@
 //! Startup update check and self-updater.
 //!
-//! `rustbook-share` asks GitHub whether a newer version is available and
-//! prompts `[Y/N]` on every start. A prebuilt install downloads the matching
-//! release archive, stages it, and hands off to a small helper script that
-//! waits for this process to exit, copies the new files over the install
-//! (leaving `data/` and `.env` untouched), and restarts RustBook. A git
-//! checkout runs `git pull --ff-only`, rebuilds, and restarts.
+//! Updates are applied entirely in Rust: archives are unpacked in-process and
+//! a copy of the current executable is relaunched in a small helper mode that
+//! waits for this process to exit, replaces the program files, and restarts
+//! RustBook. No shell, PowerShell, or script file is involved, which keeps the
+//! behavior well-behaved and avoids antivirus false positives.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ use serde_json::Value;
 
 const RELEASES_API: &str = "https://api.github.com/repos/VroomNASCAR/RustBook/releases/latest";
 const SKIP_ENV: &str = "RUSTBOOK_SKIP_UPDATE_CHECK";
+const HELPER_FLAG: &str = "--rustbook-apply-update";
+const UPDATE_TEMP_PREFIX: &str = "rustbook-update-";
 const USER_AGENT: &str = concat!("rustbook/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,8 +54,243 @@ fn skip_update_check() -> bool {
         .unwrap_or(false)
 }
 
+fn info(message: impl AsRef<str>) {
+    // GUI-subsystem Windows builds may not have a valid stdout handle; never
+    // panic when there is nobody to print to.
+    let _ = writeln!(io::stdout(), "{}", message.as_ref());
+}
+
 pub fn is_source_checkout(root: &Path) -> bool {
     root.join("Cargo.toml").is_file() && root.join(".git").exists()
+}
+
+/// Returns true when this process was started as the internal update helper.
+/// Call this at the very top of `main()` in every binary. The helper never
+/// returns; it exits the process after applying the update.
+pub fn maybe_run_update_helper() {
+    let mut args = std::env::args_os();
+    let _ = args.next();
+    let Some(first) = args.next() else {
+        return;
+    };
+    if first.to_str() != Some(HELPER_FLAG) {
+        return;
+    }
+    let rest: Vec<OsString> = args.collect();
+    if let Err(error) = run_update_helper(&rest) {
+        let _ = writeln!(io::stderr(), "RustBook update failed: {error}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+/// Remove leftover temporary update folders and interrupted backup files from
+/// older runs. Best effort: locked files are cleaned up on a later start.
+pub fn cleanup_update_leftovers() {
+    let temp = std::env::temp_dir();
+    if let Ok(entries) = fs::read_dir(&temp) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with(UPDATE_TEMP_PREFIX) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|name| name.to_str())) {
+            let prefix = format!(".{name}.old-");
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn update_temp_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("{UPDATE_TEMP_PREFIX}{}", std::process::id()))
+}
+
+fn run_update_helper(args: &[OsString]) -> Result<(), String> {
+    // Layout: <mode> <target> <parent-pid> <extra> -- <restart args...>
+    if args.len() < 5 || args[4].to_str() != Some("--") {
+        return Err("invalid update helper arguments".to_string());
+    }
+    let mode = args[0].to_str().ok_or_else(|| "invalid update helper mode".to_string())?;
+    let target = PathBuf::from(&args[1]);
+    let parent_pid: u32 = args[2]
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| "invalid update helper process id".to_string())?;
+    let extra = PathBuf::from(&args[3]);
+    let restart_args = &args[5..];
+
+    wait_for_process_exit(parent_pid);
+
+    match mode {
+        "standalone" => {
+            // target is the executable to replace; extra is the downloaded exe.
+            replace_file(&target, &extra)?;
+            launch(&target, restart_args)?;
+        }
+        "release" => {
+            // target is the install folder; extra is the binary name to start.
+            let staging = target.join(".rustbook-update-staging");
+            if !staging.is_dir() {
+                return Err("the staged update is missing".to_string());
+            }
+            copy_dir_all(&staging, &target)?;
+            let _ = fs::remove_dir_all(&staging);
+            launch(&target.join(&extra), restart_args)?;
+        }
+        "source" => {
+            // target is the git checkout; extra is the binary name to start.
+            build_source_update(&target)?;
+            launch(&target.join("target").join("release").join(&extra), restart_args)?;
+        }
+        other => return Err(format!("unknown update helper mode: {other}")),
+    }
+    cleanup_own_temp();
+    Ok(())
+}
+
+fn cleanup_own_temp() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(helper_dir) = exe.parent() else {
+        return;
+    };
+    if helper_dir.file_name().and_then(|name| name.to_str()) != Some("helper") {
+        return;
+    }
+    if let Some(temp_dir) = helper_dir.parent() {
+        let _ = fs::remove_dir_all(temp_dir);
+    }
+}
+
+fn launch(exe: &Path, args: &[OsString]) -> Result<(), String> {
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        // Make sure a restarted GUI app opens its window even if the helper
+        // has no inherited console handles.
+        .env("RUSTBOOK_OPEN_WINDOW", "1");
+    command.spawn().map_err(|error| format!("Could not restart RustBook ({}): {error}", exe.display()))?;
+    Ok(())
+}
+
+fn replace_file(target: &Path, new_file: &Path) -> Result<(), String> {
+    let parent = target.parent().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
+    let name = target.file_name().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
+    let backup = parent.join(format!(".{}.old-{}", name.to_string_lossy(), std::process::id()));
+    let had_target = target.exists();
+    if had_target {
+        if backup.exists() {
+            let _ = fs::remove_file(&backup);
+        }
+        fs::rename(target, &backup).map_err(|error| format!("Could not replace the RustBook executable: {error}"))?;
+    }
+    if let Err(error) = copy_executable(new_file, target) {
+        if had_target {
+            let _ = fs::rename(&backup, target);
+        }
+        return Err(error);
+    }
+    if had_target {
+        let _ = fs::remove_file(&backup);
+    }
+    Ok(())
+}
+
+fn copy_executable(from: &Path, to: &Path) -> Result<(), String> {
+    fs::copy(from, to).map_err(|error| format!("Could not replace the RustBook executable: {error}"))?;
+    #[cfg(unix)]
+    set_executable(to)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions =
+        fs::metadata(path).map_err(|error| format!("Could not inspect the update: {error}"))?.permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).map_err(|error| format!("Could not make the update executable: {error}"))
+}
+
+fn spawn_update_helper(mode: &str, target: &Path, extra: &Path, restart_args: &[OsString]) -> Result<(), String> {
+    let temp_dir = update_temp_dir();
+    let helper_dir = temp_dir.join("helper");
+    fs::create_dir_all(&helper_dir).map_err(|error| format!("Could not prepare the update helper: {error}"))?;
+    let current = std::env::current_exe().map_err(|error| format!("Could not find this RustBook executable: {error}"))?;
+    let name = current.file_name().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
+    let helper = helper_dir.join(name);
+    fs::copy(&current, &helper).map_err(|error| format!("Could not copy the update helper: {error}"))?;
+    #[cfg(unix)]
+    set_executable(&helper)?;
+
+    let mut command = Command::new(&helper);
+    command
+        .arg(HELPER_FLAG)
+        .arg(mode)
+        .arg(target)
+        .arg(std::process::id().to_string())
+        .arg(extra)
+        .arg("--")
+        .args(restart_args);
+    if mode == "source" {
+        // Keep the build output visible when updating a git checkout.
+        command.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    } else {
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    command.spawn().map_err(|error| format!("Could not start the update helper: {error}"))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn wait_for_process_exit(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !handle.is_null() {
+            WaitForSingleObject(handle, INFINITE);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_process_exit(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    loop {
+        // Signal 0 checks whether the process still exists without touching it.
+        let result = unsafe { kill(pid as i32, 0) };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            // EPERM means the process exists but belongs to someone else.
+            if error.raw_os_error() != Some(1) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn parse_version(text: &str) -> Option<Version> {
@@ -181,6 +418,17 @@ fn standalone_prompt(question: &str) -> bool {
     prompt_yes_no(question)
 }
 
+fn restart_args() -> Vec<OsString> {
+    std::env::args_os().skip(1).collect()
+}
+
+#[cfg(windows)]
+fn hide_child_windows() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let handle = std::io::stdout().as_raw_handle();
+    handle.is_null() || handle as isize == -1
+}
+
 async fn check_source_update(root: &Path) -> Result<UpdateOutcome, String> {
     let local = git_output(root, &["rev-parse", "HEAD"])?;
     let remote_line = git_output(root, &["ls-remote", "origin", "refs/heads/main"])?;
@@ -202,10 +450,10 @@ async fn check_source_update(root: &Path) -> Result<UpdateOutcome, String> {
         return Ok(UpdateOutcome::Continue);
     }
 
-    let script = std::env::temp_dir().join(format!("rustbook-update-{}.{}", std::process::id(), helper_extension()));
-    fs::write(&script, source_update_script(root)).map_err(|error| format!("Could not write update script: {error}"))?;
-    spawn_helper(&script)?;
-    println!("Updating RustBook from GitHub. It will restart when the build finishes.");
+    let extra = PathBuf::from(restart_binary_name());
+    let args = restart_args();
+    spawn_update_helper("source", root, &extra, &args)?;
+    info("Updating RustBook from GitHub. It will restart when the build finishes.");
     Ok(UpdateOutcome::Restarting)
 }
 
@@ -221,6 +469,45 @@ fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
         return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn build_source_update(root: &Path) -> Result<(), String> {
+    run_tool(root, "git", &["pull", "--ff-only"])?;
+    run_tool(
+        root,
+        "cargo",
+        &["build", "--release", "-p", "rustbook-web", "--target", "wasm32-unknown-unknown"],
+    )?;
+    run_tool(
+        root,
+        "wasm-bindgen",
+        &[
+            "--target",
+            "web",
+            "--out-dir",
+            "public/pkg",
+            "--out-name",
+            "rustbook_web",
+            "target/wasm32-unknown-unknown/release/rustbook_web.wasm",
+        ],
+    )?;
+    run_tool(root, "cargo", &["build", "--release", "-p", "rustbook-server", "-p", "rustbook-share", "-p", "rustbook"])
+}
+
+fn run_tool(root: &Path, program: &str, args: &[&str]) -> Result<(), String> {
+    let mut command = Command::new(program);
+    command.current_dir(root).args(args);
+    #[cfg(windows)]
+    if hide_child_windows() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = command.status().map_err(|error| format!("Could not run {program}: {error}"))?;
+    if !status.success() {
+        return Err(format!("{program} failed with status {status}"));
+    }
+    Ok(())
 }
 
 async fn check_release_update(root: &Path) -> Result<UpdateOutcome, String> {
@@ -239,7 +526,7 @@ async fn check_release_update(root: &Path) -> Result<UpdateOutcome, String> {
             latest.tag
         ));
     };
-    let Some(asset_url) = latest.asset_url(asset_name) else {
+    let Some(asset) = latest.asset(asset_name) else {
         return Err(format!(
             "RustBook {} is available, but its release is missing {asset_name}.",
             latest.tag
@@ -254,44 +541,44 @@ async fn check_release_update(root: &Path) -> Result<UpdateOutcome, String> {
         return Ok(UpdateOutcome::Continue);
     }
 
-    println!("Downloading RustBook {}...", latest.tag);
+    info(format!("Downloading RustBook {}...", latest.tag));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .connect_timeout(Duration::from_secs(15))
         .build()
         .map_err(|error| format!("Could not prepare the download: {error}"))?;
-    let response = client
-        .get(asset_url)
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .send()
-        .await
-        .map_err(|error| format!("Could not download the update: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("Could not download the update (HTTP {}).", response.status()));
-    }
-    let bytes = response.bytes().await.map_err(|error| format!("Could not read the update download: {error}"))?;
+    let bytes = download_asset(&client, asset).await?;
 
-    let temp = std::env::temp_dir().join(format!("rustbook-update-{}", std::process::id()));
+    let temp = update_temp_dir();
     if temp.exists() {
         let _ = fs::remove_dir_all(&temp);
     }
-    fs::create_dir_all(&temp).map_err(|error| format!("Could not create a temporary folder: {error}"))?;
-    let archive = temp.join(asset_name);
+    let download_dir = temp.join("download");
+    let extract = temp.join("extract");
+    fs::create_dir_all(&download_dir).map_err(|error| format!("Could not create a temporary folder: {error}"))?;
+    fs::create_dir_all(&extract).map_err(|error| format!("Could not create an extraction folder: {error}"))?;
+    let archive = download_dir.join(&asset.name);
     fs::write(&archive, &bytes).map_err(|error| format!("Could not save the update download: {error}"))?;
 
-    let extract = temp.join("extract");
-    fs::create_dir_all(&extract).map_err(|error| format!("Could not create an extraction folder: {error}"))?;
-    println!("Unpacking update...");
-    let result = extract_archive(&archive, &extract)
+    info("Unpacking update...");
+    let staged = extract_archive(&archive, &extract)
         .and_then(|_| find_package_dir(&extract))
         .and_then(|package| stage_release(root, &package));
-    let _ = fs::remove_dir_all(&temp);
-    result?;
+    let _ = fs::remove_dir_all(&download_dir);
+    let _ = fs::remove_dir_all(&extract);
+    if let Err(error) = staged {
+        let _ = fs::remove_dir_all(&temp);
+        return Err(error);
+    }
 
-    let script = std::env::temp_dir().join(format!("rustbook-update-{}.{}", std::process::id(), helper_extension()));
-    fs::write(&script, release_update_script(root)).map_err(|error| format!("Could not write update script: {error}"))?;
-    spawn_helper(&script)?;
-    println!("Update ready. RustBook is restarting...");
+    let extra = PathBuf::from(restart_binary_name());
+    let args = restart_args();
+    if let Err(error) = spawn_update_helper("release", root, &extra, &args) {
+        let _ = fs::remove_dir_all(root.join(".rustbook-update-staging"));
+        let _ = fs::remove_dir_all(&temp);
+        return Err(error);
+    }
+    info("Update ready. RustBook is restarting...");
     Ok(UpdateOutcome::Restarting)
 }
 
@@ -299,12 +586,6 @@ async fn check_release_update(root: &Path) -> Result<UpdateOutcome, String> {
 /// asset, then restart it. Used when the app runs on its own (for example
 /// `RustBook.exe` on the Desktop) instead of inside an extracted release folder.
 pub async fn maybe_update_standalone() -> Result<UpdateOutcome, String> {
-    maybe_update_standalone_with(None).await
-}
-
-/// Like [`maybe_update_standalone`], but also stops an already-running
-/// background server listening on `stop_port` before replacing the executable.
-pub async fn maybe_update_standalone_with(stop_port: Option<u16>) -> Result<UpdateOutcome, String> {
     if skip_update_check() {
         return Ok(UpdateOutcome::Continue);
     }
@@ -323,7 +604,7 @@ pub async fn maybe_update_standalone_with(stop_port: Option<u16>) -> Result<Upda
             latest.tag
         ));
     };
-    let Some(asset_url) = latest.asset_url(asset_name) else {
+    let Some(asset) = latest.asset(asset_name) else {
         return Err(format!(
             "RustBook {} is available, but its release is missing {asset_name}.",
             latest.tag
@@ -334,125 +615,77 @@ pub async fn maybe_update_standalone_with(stop_port: Option<u16>) -> Result<Upda
         latest.tag,
         env!("CARGO_PKG_VERSION")
     );
-    if !prompt_yes_no(&question) {
+    if !standalone_prompt(&question) {
         return Ok(UpdateOutcome::Continue);
     }
 
-    println!("Downloading RustBook {}...", latest.tag);
+    info(format!("Downloading RustBook {}...", latest.tag));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .connect_timeout(Duration::from_secs(15))
         .build()
         .map_err(|error| format!("Could not prepare the download: {error}"))?;
-    let response = client
-        .get(asset_url)
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .send()
-        .await
-        .map_err(|error| format!("Could not download the update: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("Could not download the update (HTTP {}).", response.status()));
-    }
-    let bytes = response.bytes().await.map_err(|error| format!("Could not read the update download: {error}"))?;
+    let bytes = download_asset(&client, asset).await?;
 
-    install_standalone_update(&bytes, stop_port)?;
-    println!("Update ready. RustBook is restarting...");
+    let exe = std::env::current_exe().map_err(|error| format!("Could not find this RustBook executable: {error}"))?;
+    let name = exe.file_name().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
+    let temp = update_temp_dir();
+    if temp.exists() {
+        let _ = fs::remove_dir_all(&temp);
+    }
+    let payload_dir = temp.join("payload");
+    fs::create_dir_all(&payload_dir).map_err(|error| format!("Could not create a temporary folder: {error}"))?;
+    let new_exe = payload_dir.join(name);
+    fs::write(&new_exe, &bytes).map_err(|error| format!("Could not save the update: {error}"))?;
+    #[cfg(unix)]
+    set_executable(&new_exe)?;
+
+    let args = restart_args();
+    if let Err(error) = spawn_update_helper("standalone", &exe, &new_exe, &args) {
+        let _ = fs::remove_dir_all(&temp);
+        return Err(error);
+    }
+    info("Update ready. RustBook is restarting...");
     Ok(UpdateOutcome::Restarting)
 }
 
-#[cfg(not(windows))]
-fn stop_listener_on_port(port: u16) {
-    let output = Command::new("lsof")
-        .args(["-ti", &format!("tcp:{port}"), "-sTCP:LISTEN"])
-        .output();
-    let Ok(output) = output else {
-        return;
-    };
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Ok(pid) = line.trim().parse::<i32>() {
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-}
-
-fn install_standalone_update(bytes: &[u8], stop_port: Option<u16>) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|error| format!("Could not find this RustBook executable: {error}"))?;
-
-    #[cfg(windows)]
-    {
-        let temp = std::env::temp_dir().join(format!("rustbook-update-{}.exe", std::process::id()));
-        fs::write(&temp, bytes).map_err(|error| format!("Could not save the update: {error}"))?;
-        let script = std::env::temp_dir().join(format!("rustbook-update-{}.ps1", std::process::id()));
-        let body = format!(
-            r#"$ErrorActionPreference = 'Stop'
-$old = @()
-if (__PORT__ -gt 0) {{
-  $old = @(Get-NetTCPConnection -LocalPort __PORT__ -State Listen -ErrorAction SilentlyContinue |
-    Select-Object -ExpandProperty OwningProcess -Unique)
-  foreach ($owner in $old) {{ Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue }}
-}}
-while (Get-Process -Id __PID__ -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}
-foreach ($owner in $old) {{
-  while (Get-Process -Id $owner -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 100 }}
-}}
-Move-Item -LiteralPath {new} -Destination {exe} -Force
-Start-Process -FilePath {exe}
-Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-"#,
-            new = ps_quote(&temp.to_string_lossy()),
-            exe = ps_quote(&exe.to_string_lossy()),
-        )
-        .replace("__PID__", &std::process::id().to_string())
-        .replace("__PORT__", &stop_port.unwrap_or(0).to_string());
-        fs::write(&script, body).map_err(|error| format!("Could not write update script: {error}"))?;
-        spawn_helper(&script)?;
-        return Ok(());
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Some(port) = stop_port {
-            stop_listener_on_port(port);
-        }
-        let file_name = exe
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
-        let temp = exe.with_file_name(format!(".{file_name}.update-{}", std::process::id()));
-        fs::write(&temp, bytes).map_err(|error| format!("Could not save the update: {error}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = fs::metadata(&temp).map_err(|error| format!("Could not inspect the update: {error}"))?.permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(&temp, permissions).map_err(|error| format!("Could not make the update executable: {error}"))?;
-        }
-        fs::rename(&temp, &exe).map_err(|error| format!("Could not replace the RustBook executable: {error}"))?;
-        Command::new(&exe)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|error| format!("Could not restart RustBook: {error}"))?;
-        Ok(())
-    }
+struct Asset {
+    name: String,
+    url: String,
+    digest: Option<String>,
 }
 
 struct ReleaseInfo {
     tag: String,
     version: Version,
-    assets: Vec<(String, String)>,
+    assets: Vec<Asset>,
 }
 
 impl ReleaseInfo {
-    fn asset_url(&self, name: &str) -> Option<&str> {
-        self.assets.iter().find(|(asset, _)| asset == name).map(|(_, url)| url.as_str())
+    fn asset(&self, name: &str) -> Option<&Asset> {
+        self.assets.iter().find(|asset| asset.name == name)
     }
+}
+
+fn parse_release(data: &Value) -> Option<ReleaseInfo> {
+    let tag = data.get("tag_name").and_then(Value::as_str)?.to_string();
+    let version = parse_version(&tag)?;
+    let assets = data
+        .get("assets")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("name").and_then(Value::as_str)?.to_string();
+                    let url = item.get("browser_download_url").and_then(Value::as_str)?.to_string();
+                    let digest = item.get("digest").and_then(Value::as_str).map(str::to_string);
+                    Some(Asset { name, url, digest })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ReleaseInfo { tag, version, assets })
 }
 
 async fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
@@ -475,27 +708,41 @@ async fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
         return Err(format!("GitHub returned HTTP {}.", response.status()));
     }
     let data: Value = response.json().await.map_err(|error| format!("Could not read the GitHub response: {error}"))?;
-    let Some(tag) = data.get("tag_name").and_then(Value::as_str).map(str::to_string) else {
-        return Ok(None);
+    Ok(parse_release(&data))
+}
+
+async fn download_asset(client: &reqwest::Client, asset: &Asset) -> Result<Vec<u8>, String> {
+    let response = client
+        .get(&asset.url)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .send()
+        .await
+        .map_err(|error| format!("Could not download the update: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Could not download the update (HTTP {}).", response.status()));
+    }
+    let bytes = response.bytes().await.map_err(|error| format!("Could not read the update download: {error}"))?;
+    verify_digest(&bytes, asset.digest.as_deref())?;
+    Ok(bytes.to_vec())
+}
+
+fn verify_digest(bytes: &[u8], digest: Option<&str>) -> Result<(), String> {
+    let Some(digest) = digest else {
+        return Ok(());
     };
-    let Some(version) = parse_version(&tag) else {
-        return Ok(None);
+    let Some((algorithm, expected)) = digest.trim().split_once(':') else {
+        return Ok(());
     };
-    let assets = data
-        .get("assets")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let name = item.get("name").and_then(Value::as_str)?;
-                    let url = item.get("browser_download_url").and_then(Value::as_str)?;
-                    Some((name.to_string(), url.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(Some(ReleaseInfo { tag, version, assets }))
+    if !algorithm.eq_ignore_ascii_case("sha256") {
+        return Ok(());
+    }
+    let actual = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let actual: String = actual.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    if actual.eq_ignore_ascii_case(expected.trim()) {
+        Ok(())
+    } else {
+        Err("The downloaded update failed its integrity check.".to_string())
+    }
 }
 
 fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
@@ -504,40 +751,60 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.eq_ignore_ascii_case("zip"))
         .unwrap_or(false);
-
-    #[cfg(windows)]
-    {
-        let command = if is_zip {
-            format!(
-                "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
-                ps_quote(&archive.to_string_lossy()),
-                ps_quote(&dest.to_string_lossy())
-            )
-        } else {
-            format!(
-                "tar -xzf {} -C {}",
-                ps_quote(&archive.to_string_lossy()),
-                ps_quote(&dest.to_string_lossy())
-            )
-        };
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command])
-            .output()
-            .map_err(|error| format!("Could not run PowerShell to unpack the update: {error}"))?;
-        if !output.status.success() {
-            return Err(format!("Could not unpack the update: {}", String::from_utf8_lossy(&output.stderr).trim()));
-        }
+    if is_zip {
+        return extract_zip(archive, dest);
     }
+
     #[cfg(not(windows))]
     {
-        let output = if is_zip {
-            Command::new("unzip").args(["-q", "-o"]).arg(archive).arg("-d").arg(dest).output()
-        } else {
-            Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(dest).output()
-        }
-        .map_err(|error| format!("Could not run the unpacker: {error}"))?;
+        let output = Command::new("tar")
+            .arg("-xzf")
+            .arg(archive)
+            .arg("-C")
+            .arg(dest)
+            .output()
+            .map_err(|error| format!("Could not run the unpacker: {error}"))?;
         if !output.status.success() {
             return Err(format!("Could not unpack the update: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let _ = dest;
+        Err("Unsupported update archive format.".to_string())
+    }
+}
+
+fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
+    let file = fs::File::open(archive).map_err(|error| format!("Could not open the update archive: {error}"))?;
+    let mut zip =
+        zip::ZipArchive::new(file).map_err(|error| format!("Could not read the update archive: {error}"))?;
+    for index in 0..zip.len() {
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|error| format!("Could not read the update archive: {error}"))?;
+        let Some(relative) = entry.enclosed_name().map(Path::to_path_buf) else {
+            continue;
+        };
+        let out_path = dest.join(relative);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|error| format!("Could not create {}: {error}", out_path.display()))?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+        }
+        let mut out = fs::File::create(&out_path)
+            .map_err(|error| format!("Could not create {}: {error}", out_path.display()))?;
+        io::copy(&mut entry, &mut out)
+            .map_err(|error| format!("Could not unpack {}: {error}", out_path.display()))?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode));
         }
     }
     Ok(())
@@ -592,41 +859,6 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn helper_extension() -> &'static str {
-    if cfg!(windows) {
-        "ps1"
-    } else {
-        "sh"
-    }
-}
-
-fn spawn_helper(script: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut command = Command::new("powershell");
-        command
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
-            .arg(script)
-            .creation_flags(CREATE_NO_WINDOW);
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut command = Command::new("sh");
-        command.arg(script);
-        command
-    };
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("Could not start the update helper: {error}"))?;
-    Ok(())
-}
-
 fn restart_binary_name() -> String {
     let name = std::env::current_exe()
         .ok()
@@ -640,97 +872,6 @@ fn restart_binary_name() -> String {
     } else {
         "rustbook-share".to_string()
     }
-}
-
-fn release_update_script(root: &Path) -> String {
-    let template = if cfg!(windows) {
-        r#"$ErrorActionPreference = 'Stop'
-$root = '__ROOT__'
-$staging = Join-Path $root '.rustbook-update-staging'
-while (Get-Process -Id __PID__ -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }
-function Copy-Tree([string]$src, [string]$dst) {
-    if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst | Out-Null }
-    Get-ChildItem -LiteralPath $src -Force | ForEach-Object {
-        $target = Join-Path $dst $_.Name
-        if ($_.PSIsContainer) { Copy-Tree $_.FullName $target }
-        else { Copy-Item -LiteralPath $_.FullName -Destination $target -Force }
-    }
-}
-Write-Host 'Applying RustBook update...'
-Copy-Tree $staging $root
-Remove-Item -LiteralPath $staging -Recurse -Force
-Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-& (Join-Path $root '__BIN__')
-"#
-    } else {
-        r#"#!/bin/sh
-set -eu
-root='__ROOT__'
-while kill -0 __PID__ 2>/dev/null; do sleep 0.2; done
-cd "$root"
-echo "Applying RustBook update..."
-cp -R '.rustbook-update-staging/.' .
-rm -rf '.rustbook-update-staging'
-rm -f "$0"
-exec './__BIN__'
-"#
-    };
-    template
-        .replace("__ROOT__", &shell_quote(root))
-        .replace("__PID__", &std::process::id().to_string())
-        .replace("__BIN__", &restart_binary_name())
-}
-
-fn source_update_script(root: &Path) -> String {
-    let template = if cfg!(windows) {
-        r#"$ErrorActionPreference = 'Stop'
-$root = '__ROOT__'
-while (Get-Process -Id __PID__ -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }
-Set-Location -LiteralPath $root
-Write-Host 'Updating RustBook from GitHub...'
-git pull --ff-only
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-cargo build --release -p rustbook-web --target wasm32-unknown-unknown
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-wasm-bindgen --target web --out-dir public\pkg --out-name rustbook_web target\wasm32-unknown-unknown\release\rustbook_web.wasm
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-cargo build --release -p rustbook-server -p rustbook-share -p rustbook
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& .\target\release\__BIN__
-"#
-    } else {
-        r#"#!/bin/sh
-set -eu
-root='__ROOT__'
-while kill -0 __PID__ 2>/dev/null; do sleep 0.2; done
-cd "$root"
-echo "Updating RustBook from GitHub..."
-git pull --ff-only
-cargo build --release -p rustbook-web --target wasm32-unknown-unknown
-wasm-bindgen --target web --out-dir public/pkg --out-name rustbook_web target/wasm32-unknown-unknown/release/rustbook_web.wasm
-cargo build --release -p rustbook-server -p rustbook-share -p rustbook
-exec ./target/release/__BIN__
-"#
-    };
-    template
-        .replace("__ROOT__", &shell_quote(root))
-        .replace("__PID__", &std::process::id().to_string())
-        .replace("__BIN__", &restart_binary_name())
-}
-
-#[cfg(windows)]
-fn ps_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-#[cfg(windows)]
-fn shell_quote(path: &Path) -> String {
-    path.to_string_lossy().replace('\'', "''")
-}
-
-#[cfg(not(windows))]
-fn shell_quote(path: &Path) -> String {
-    path.to_string_lossy().replace('\'', "'\\''")
 }
 
 #[cfg(test)]
@@ -785,16 +926,67 @@ mod tests {
     }
 
     #[test]
-    fn scripts_replace_placeholders() {
-        let root = Path::new("/tmp/RustBook's Folder");
-        let script = release_update_script(root);
-        assert!(!script.contains("__ROOT__"));
-        assert!(!script.contains("__PID__"));
-        assert!(!script.contains("__BIN__"));
-        assert!(script.contains("RustBook"));
-        let source = source_update_script(root);
-        assert!(!source.contains("__ROOT__"));
-        assert!(!source.contains("__PID__"));
-        assert!(!source.contains("__BIN__"));
+    fn parses_release_assets_and_digests() {
+        let data = serde_json::json!({
+            "tag_name": "v2.2.4",
+            "assets": [
+                {
+                    "name": "RustBook.exe",
+                    "browser_download_url": "https://example.com/RustBook.exe",
+                    "digest": "sha256:abc"
+                }
+            ]
+        });
+        let release = parse_release(&data).unwrap();
+        assert_eq!(release.version, Version(2, 2, 4));
+        let asset = release.asset("RustBook.exe").unwrap();
+        assert_eq!(asset.url, "https://example.com/RustBook.exe");
+        assert_eq!(asset.digest.as_deref(), Some("sha256:abc"));
+        assert!(release.asset("missing").is_none());
+    }
+
+    #[test]
+    fn verifies_download_digests() {
+        let data = b"hello";
+        let digest = "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(verify_digest(data, Some(digest)).is_ok());
+        assert!(verify_digest(data, None).is_ok());
+        assert!(verify_digest(data, Some("sha256:deadbeef")).is_err());
+        assert!(verify_digest(data, Some("md5:whatever")).is_ok());
+    }
+
+    #[test]
+    fn replaces_an_executable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("RustBook");
+        let new_file = dir.path().join("RustBook.new");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&new_file, b"new").unwrap();
+        replace_file(&target, &new_file).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".old-"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn extracts_zip_archives_in_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("update.zip");
+        {
+            let file = fs::File::create(&archive).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("package/hello.txt", options).unwrap();
+            writer.write_all(b"hello world").unwrap();
+            writer.finish().unwrap();
+        }
+        let dest = dir.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+        extract_archive(&archive, &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("package").join("hello.txt")).unwrap(), "hello world");
     }
 }

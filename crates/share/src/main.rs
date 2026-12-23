@@ -108,6 +108,8 @@ async fn wait_for_shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
+    update::maybe_run_update_helper();
+    update::cleanup_update_leftovers();
     use_embedded_assets();
     let root = ServerOptions::default_root();
     load_env_file(&root);

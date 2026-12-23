@@ -181,6 +181,13 @@ automatically. No console window stays open; close the RustBook window to stop i
 release is available, the single-file app asks whether to update, downloads it, replaces itself and
 restarts.
 
+RustBook updates itself without PowerShell or helper scripts. If Windows Defender or SmartScreen
+warns about the unsigned download, choose **More info -> Run anyway**, or restore the file from
+Windows Security -> Virus & threat protection -> Protection history and add an exclusion for
+`RustBook.exe`. Releases can be marked as coming from a verified publisher by setting the
+`WINDOWS_CERTIFICATE` (base64 `.pfx`) and `WINDOWS_CERTIFICATE_PASSWORD` repository secrets; the
+release workflow signs the Windows executables automatically when those secrets are present.
+
 Prefer the folder install? Download `rustbook-windows-x64.zip`, unzip it, open PowerShell in the
 extracted `rustbook-windows-x64` folder, and run `.\rustbook-share.exe` (or `.\RustBook.exe`).
 

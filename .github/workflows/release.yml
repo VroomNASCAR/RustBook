@@ -13,6 +13,11 @@ jobs:
   build:
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    env:
+      # Optional Authenticode code-signing certificate (base64 .pfx) and its
+      # password. When configured as repository secrets, Windows releases are
+      # signed below, which prevents SmartScreen and Defender warnings.
+      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +66,28 @@ jobs:
 
       - name: Build native binaries
         run: cargo build --release -p rustbook-server -p rustbook-share -p rustbook
+
+      - name: Sign Windows binaries
+        if: matrix.os == 'windows-latest' && env.WINDOWS_CERTIFICATE != ''
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $certPath = Join-Path $env:RUNNER_TEMP 'rustbook-codesign.pfx'
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env.WINDOWS_CERTIFICATE))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe was not found on the runner.' }
+          $binaries = @(
+            'target\release\rustbook-server.exe',
+            'target\release\rustbook-share.exe',
+            'target\release\RustBook.exe'
+          )
+          foreach ($exe in $binaries) {
+            & $signtool.FullName sign /fd SHA256 /f $certPath /p $env.WINDOWS_CERTIFICATE_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $exe
+            if ($LASTEXITCODE -ne 0) { throw "Signing failed for $exe" }
+          }
+          Remove-Item -LiteralPath $certPath -Force
 
       - name: Stage files
         shell: bash

@@ -198,77 +198,32 @@ async fn running_server(port: &str) -> Option<ServerInfo> {
 fn kill_pid(pid: u32) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-fn kill_port_listener(port: u16) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = format!(
-            "$listeners = @(Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique); foreach ($owner in $listeners) {{ Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue }}"
-        );
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(output) = Command::new("lsof")
-            .args(["-ti", &format!("tcp:{port}"), "-sTCP:LISTEN"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                if let Ok(pid) = line.trim().parse::<i32>() {
-                    let _ = Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !handle.is_null() {
+                TerminateProcess(handle, 1);
+                CloseHandle(handle);
             }
+        }
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            kill(pid as i32, 15);
         }
     }
 }
 
 async fn stop_server_instance(port: u16, pid: Option<u32>) -> bool {
-    if let Some(pid) = pid {
-        kill_pid(pid);
-    }
-    for _ in 0..20 {
-        if running_server(&port.to_string()).await.is_none() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    kill_port_listener(port);
+    let Some(pid) = pid else {
+        return false;
+    };
+    kill_pid(pid);
     for _ in 0..30 {
         if running_server(&port.to_string()).await.is_none() {
             return true;
@@ -287,25 +242,48 @@ fn notebook_url(port: u16, data_dir: &Path) -> String {
 
 fn open_browser(url: &str) {
     #[cfg(target_os = "windows")]
-    let result = {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // `cmd /C start` mangles Rust's quoted arguments on Windows (cmd sees
-        // the escaped quotes as a literal path and reports `cannot find "\"`).
-        // rundll32's URL handler takes the URL as a normal argument and opens
-        // it in the default browser without a console window.
-        Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
+    let result: Result<(), String> = {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |text: &str| -> Vec<u16> {
+            OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
+        };
+        let operation = wide("open");
+        let file = wide(url);
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result.is_null() || result as isize <= 32 {
+            Err("ShellExecuteW failed".to_string())
+        } else {
+            Ok(())
+        }
     };
     #[cfg(target_os = "macos")]
-    let result = Command::new("open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let result: Result<(), std::io::Error> = Command::new("open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ());
     #[cfg(all(unix, not(target_os = "macos")))]
-    let result = Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let result: Result<(), std::io::Error> = Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ());
     if let Err(error) = result {
         errln!("Could not open the browser automatically ({error}). Open this link: {url}");
     }
@@ -445,7 +423,7 @@ async fn prepare(port: String, host: String, ngrok_domain: String, root: PathBuf
     // background server is still running, so an old exe can update itself.
     let is_standalone = !update::is_source_checkout(&root) && !package_install(&root);
     let update_result = if is_standalone {
-        update::maybe_update_standalone_with(if already_running { Some(numeric_port) } else { None }).await
+        update::maybe_update_standalone().await
     } else if already_running {
         Ok(UpdateOutcome::Continue)
     } else {
@@ -492,11 +470,18 @@ async fn prepare(port: String, host: String, ngrok_domain: String, root: PathBuf
         },
     };
     let server = RustBookServer::new(options);
-    let handle = match server.listen(addr).await {
-        Ok(handle) => handle,
-        Err(error) => {
-            errln!("The RustBook server did not start on port {port}: {error}");
-            std::process::exit(1);
+    let mut bind_attempts = 0;
+    let handle = loop {
+        match server.listen(addr).await {
+            Ok(handle) => break handle,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && bind_attempts < 30 => {
+                bind_attempts += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => {
+                errln!("The RustBook server did not start on port {port}: {error}");
+                std::process::exit(1);
+            }
         }
     };
     let bound_port = handle.port();
@@ -542,6 +527,8 @@ async fn prepare(port: String, host: String, ngrok_domain: String, root: PathBuf
 }
 
 fn main() {
+    update::maybe_run_update_helper();
+    update::cleanup_update_leftovers();
     let args = match parse_args() {
         Ok(args) => args,
         Err(error) => {
@@ -570,7 +557,10 @@ fn main() {
     // the URL without opening a window. A GUI-subsystem Windows app started
     // from Explorer has no inherited stdout handle, so its terminal check is
     // false even though it should open the window.
-    let should_open = !no_open && (std::io::stdout().is_terminal() || launched_without_stdout());
+    let should_open = !no_open
+        && (std::io::stdout().is_terminal()
+            || launched_without_stdout()
+            || env_flag("RUSTBOOK_OPEN_WINDOW"));
 
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
