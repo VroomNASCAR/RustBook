@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "rustbook"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "png",
  "reqwest",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "rustbook-core"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "getrandom 0.2.17",
  "js-sys",
@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "rustbook-server"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "axum",
  "futures-util",
@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "rustbook-share"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "reqwest",
  "rustbook-server",
@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "rustbook-web"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "getrandom 0.2.17",
  "js-sys",
