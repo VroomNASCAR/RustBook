@@ -251,12 +251,10 @@ fn spawn_update_helper(mode: &str, target: &Path, extra: &Path, restart_args: &[
         .arg(extra)
         .arg("--")
         .args(restart_args);
-    if mode == "source" {
-        // Keep the build output visible when updating a git checkout.
-        command.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    } else {
-        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    }
+    // Inherit stdout/stderr so a console build keeps its terminal after
+    // restarting and a git checkout keeps showing the build output. GUI builds
+    // simply ignore invalid console handles.
+    command.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
     command.spawn().map_err(|error| format!("Could not start the update helper: {error}"))?;
     Ok(())
 }
