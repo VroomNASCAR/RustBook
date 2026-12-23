@@ -5,6 +5,11 @@
 //! in a stable per-user data folder so launching this executable and running
 //! `cargo run --release -p rustbook-share` always share the same notes.
 
+// On Windows, release builds are GUI-subsystem apps so double-clicking the
+// executable does not leave a console window open. Debug builds keep the
+// console for `cargo run` and tests.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -17,6 +22,31 @@ use rustbook_server::{
     latest_space_id, load_env_file, use_embedded_assets, RustBookServer, ServerOptions,
 };
 use tokio::net::lookup_host;
+
+// A GUI-subsystem Windows app has no console and may not have valid stdout or
+// stderr handles. The standard print macros panic on a failed write, so these
+// helpers ignore write errors while keeping normal terminal/test output.
+macro_rules! outln {
+    () => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout());
+    }};
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+macro_rules! errln {
+    () => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr());
+    }};
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 
 const USAGE: &str = "RustBook desktop app
 
@@ -46,11 +76,11 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("{USAGE}");
+                outln!("{USAGE}");
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("RustBook v{}", env!("CARGO_PKG_VERSION"));
+                outln!("RustBook v{}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "--no-open" => parsed.no_open = true,
@@ -164,18 +194,27 @@ fn notebook_url(port: u16, data_dir: &Path) -> String {
 
 fn open_browser(url: &str) {
     #[cfg(target_os = "windows")]
-    let result = Command::new("cmd")
-        .args(["/C", &format!("start \"\" \"{url}\"")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let result = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // `cmd /C start` mangles Rust's quoted arguments on Windows (cmd sees
+        // the escaped quotes as a literal path and reports `cannot find "\"`).
+        // rundll32's URL handler takes the URL as a normal argument and opens
+        // it in the default browser without a console window.
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+    };
     #[cfg(target_os = "macos")]
     let result = Command::new("open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let result = Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     if let Err(error) = result {
-        eprintln!("Could not open the browser automatically ({error}). Open this link: {url}");
+        errln!("Could not open the browser automatically ({error}). Open this link: {url}");
     }
 }
 
@@ -204,12 +243,25 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn launched_without_stdout() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let handle = std::io::stdout().as_raw_handle();
+        handle.is_null() || handle as isize == -1
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args = match parse_args() {
         Ok(args) => args,
         Err(error) => {
-            eprintln!("{error}\n\n{USAGE}");
+            errln!("{error}\n\n{USAGE}");
             std::process::exit(2);
         }
     };
@@ -229,10 +281,12 @@ async fn main() {
         std::env::set_var("TUNNEL_API", format!("http://127.0.0.1:{ngrok_api_port}/api/tunnels"));
     }
     let no_open = args.no_open || env_flag("RUSTBOOK_NO_OPEN");
-    // Open the browser when a person is running the app in a terminal
-    // (including double-clicking the Windows .exe). Piped/headless test runs
-    // still print the URL without launching a browser.
-    let should_open = !no_open && std::io::stdout().is_terminal();
+    // Open the browser when a person is running the app in a terminal or
+    // double-clicked the Windows .exe. Piped/headless test runs still print
+    // the URL without launching a browser. A GUI-subsystem Windows app started
+    // from Explorer has no inherited stdout handle, so its terminal check is
+    // false even though it should open the browser.
+    let should_open = !no_open && (std::io::stdout().is_terminal() || launched_without_stdout());
     let already_running = server_is_up(&port).await;
 
     if !already_running {
@@ -244,7 +298,7 @@ async fn main() {
         match update_result {
             Ok(UpdateOutcome::Continue) => {}
             Ok(UpdateOutcome::Restarting) => return,
-            Err(error) => eprintln!("Skipping update check: {error}"),
+            Err(error) => errln!("Skipping update check: {error}"),
         }
     }
 
@@ -255,9 +309,9 @@ async fn main() {
 
     if already_running {
         let url = notebook_url(numeric_port, &data_dir);
-        println!("RustBook is already running on port {port}.");
-        println!("Notes are saved in: {}", data_dir.display());
-        println!("Open in your browser: {url}");
+        outln!("RustBook is already running on port {port}.");
+        outln!("Notes are saved in: {}", data_dir.display());
+        outln!("Open in your browser: {url}");
         if should_open {
             open_browser(&url);
         }
@@ -269,7 +323,7 @@ async fn main() {
         Err(_) => match lookup_host((host.as_str(), numeric_port)).await.ok().and_then(|mut addrs| addrs.next()) {
             Some(addr) => addr,
             None => {
-                eprintln!("The RustBook server did not start on port {port}.");
+                errln!("The RustBook server did not start on port {port}.");
                 std::process::exit(1);
             }
         },
@@ -278,7 +332,7 @@ async fn main() {
     let handle = match server.listen(addr).await {
         Ok(handle) => handle,
         Err(error) => {
-            eprintln!("The RustBook server did not start on port {port}: {error}");
+            errln!("The RustBook server did not start on port {port}: {error}");
             std::process::exit(1);
         }
     };
@@ -291,31 +345,37 @@ async fn main() {
             ngrok_args.push("--domain".into());
             ngrok_args.push(ngrok_domain.clone());
         }
-        match Command::new("ngrok")
+        let mut ngrok_command = Command::new("ngrok");
+        ngrok_command
             .args(&ngrok_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            ngrok_command.creation_flags(CREATE_NO_WINDOW);
+        }
+        match ngrok_command.spawn() {
             Ok(child) => {
                 if let Ok(mut guard) = child_handle.lock() {
                     *guard = Some(child);
                 }
             }
             Err(_) => {
-                println!("ngrok was not found; Share & sync will use your local network.");
+                outln!("ngrok was not found; Share & sync will use your local network.");
             }
         }
     }
 
     let url = notebook_url(bound_port, &data_dir);
-    println!();
-    println!("  RustBook is running at http://127.0.0.1:{bound_port}");
-    println!("  Open in your browser: {url}");
-    println!("  Notes are saved in: {}", data_dir.display());
-    println!("  Press Ctrl+C to stop.");
-    println!();
+    outln!();
+    outln!("  RustBook is running at http://127.0.0.1:{bound_port}");
+    outln!("  Open in your browser: {url}");
+    outln!("  Notes are saved in: {}", data_dir.display());
+    outln!("  Press Ctrl+C to stop.");
+    outln!();
     if should_open {
         open_browser(&url);
     }
