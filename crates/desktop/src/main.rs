@@ -527,7 +527,6 @@ async fn prepare(port: String, host: String, ngrok_domain: String, root: PathBuf
 }
 
 fn main() {
-    update::maybe_run_update_helper();
     update::cleanup_update_leftovers();
     let args = match parse_args() {
         Ok(args) => args,

@@ -113,6 +113,30 @@ jobs:
           $folder = "rustbook-${{ matrix.name }}"
           Compress-Archive -Path "stage/$folder" -DestinationPath "dist/$folder.zip"
 
+      - name: Scan Windows binaries with Defender
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          if (-not (Test-Path $mp)) {
+            Write-Warning "MpCmdRun.exe not found; skipping Defender scan."
+            exit 0
+          }
+          $targets = @(
+            "dist/${{ matrix.standalone }}",
+            "dist/rustbook-${{ matrix.name }}.zip"
+          )
+          $failed = $false
+          foreach ($target in $targets) {
+            Write-Host "Scanning $target..."
+            & $mp -Scan -ScanType 3 -DisableRemediation -File (Resolve-Path $target).Path
+            if ($LASTEXITCODE -eq 2) {
+              Write-Error "Windows Defender flagged $target"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash

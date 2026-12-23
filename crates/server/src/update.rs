@@ -1,10 +1,10 @@
 //! Startup update check and self-updater.
 //!
-//! Updates are applied entirely in Rust: archives are unpacked in-process and
-//! a copy of the current executable is relaunched in a small helper mode that
-//! waits for this process to exit, replaces the program files, and restarts
-//! RustBook. No shell, PowerShell, or script file is involved, which keeps the
-//! behavior well-behaved and avoids antivirus false positives.
+//! Updates are applied directly in Rust: downloaded files are verified against
+//! GitHub's SHA-256 asset digest, swapped into place via atomic rename (which
+//! also works for a running executable on Windows and Unix), and the new
+//! binary is started directly. No shell, PowerShell, temp-folder helper copy,
+//! or cross-process handle wait is involved.
 
 use std::ffi::OsString;
 use std::fs;
@@ -17,7 +17,6 @@ use serde_json::Value;
 
 const RELEASES_API: &str = "https://api.github.com/repos/VroomNASCAR/RustBook/releases/latest";
 const SKIP_ENV: &str = "RUSTBOOK_SKIP_UPDATE_CHECK";
-const HELPER_FLAG: &str = "--rustbook-apply-update";
 const UPDATE_TEMP_PREFIX: &str = "rustbook-update-";
 const USER_AGENT: &str = concat!("rustbook/", env!("CARGO_PKG_VERSION"));
 
@@ -27,11 +26,11 @@ struct Version(u64, u64, u64);
 pub enum UpdateOutcome {
     /// No update was applied; start RustBook normally.
     Continue,
-    /// An update has been staged and a helper is restarting RustBook.
+    /// An update has been applied and the new RustBook process is starting.
     Restarting,
 }
 
-/// Check for an update before RustBook starts. A `Y` answer stages the
+/// Check for an update before RustBook starts. A `Y` answer applies the
 /// update and returns [`UpdateOutcome::Restarting`]; `N` or no update
 /// returns [`UpdateOutcome::Continue`].
 pub async fn maybe_update(root: &Path) -> Result<UpdateOutcome, String> {
@@ -64,28 +63,22 @@ pub fn is_source_checkout(root: &Path) -> bool {
     root.join("Cargo.toml").is_file() && root.join(".git").exists()
 }
 
-/// Returns true when this process was started as the internal update helper.
-/// Call this at the very top of `main()` in every binary. The helper never
-/// returns; it exits the process after applying the update.
-pub fn maybe_run_update_helper() {
-    let mut args = std::env::args_os();
-    let _ = args.next();
-    let Some(first) = args.next() else {
-        return;
-    };
-    if first.to_str() != Some(HELPER_FLAG) {
-        return;
+fn is_update_leftover_name(name: &str) -> bool {
+    if !name.starts_with('.') {
+        return false;
     }
-    let rest: Vec<OsString> = args.collect();
-    if let Err(error) = run_update_helper(&rest) {
-        let _ = writeln!(io::stderr(), "RustBook update failed: {error}");
-        std::process::exit(1);
+    for marker in [".old-", ".new-"] {
+        if let Some((_, suffix)) = name.rsplit_once(marker) {
+            if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+                return true;
+            }
+        }
     }
-    std::process::exit(0);
+    false
 }
 
-/// Remove leftover temporary update folders and interrupted backup files from
-/// older runs. Best effort: locked files are cleaned up on a later start.
+/// Remove leftover temporary update folders and backup files from older runs.
+/// Best effort: locked files are cleaned up on a later start.
 pub fn cleanup_update_leftovers() {
     let temp = std::env::temp_dir();
     if let Ok(entries) = fs::read_dir(&temp) {
@@ -103,11 +96,11 @@ pub fn cleanup_update_leftovers() {
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|name| name.to_str())) {
-            let prefix = format!(".{name}.old-");
+        if let Some(dir) = exe.parent() {
             if let Ok(entries) = fs::read_dir(dir) {
                 for entry in entries.flatten() {
-                    if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let name = entry.file_name();
+                    if is_update_leftover_name(&name.to_string_lossy()) {
                         let _ = fs::remove_file(entry.path());
                     }
                 }
@@ -120,62 +113,16 @@ fn update_temp_dir() -> PathBuf {
     std::env::temp_dir().join(format!("{UPDATE_TEMP_PREFIX}{}", std::process::id()))
 }
 
-fn run_update_helper(args: &[OsString]) -> Result<(), String> {
-    // Layout: <mode> <target> <parent-pid> <extra> -- <restart args...>
-    if args.len() < 5 || args[4].to_str() != Some("--") {
-        return Err("invalid update helper arguments".to_string());
-    }
-    let mode = args[0].to_str().ok_or_else(|| "invalid update helper mode".to_string())?;
-    let target = PathBuf::from(&args[1]);
-    let parent_pid: u32 = args[2]
-        .to_str()
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(|| "invalid update helper process id".to_string())?;
-    let extra = PathBuf::from(&args[3]);
-    let restart_args = &args[5..];
-
-    wait_for_process_exit(parent_pid);
-
-    match mode {
-        "standalone" => {
-            // target is the executable to replace; extra is the downloaded exe.
-            replace_file(&target, &extra)?;
-            launch(&target, restart_args)?;
-        }
-        "release" => {
-            // target is the install folder; extra is the binary name to start.
-            let staging = target.join(".rustbook-update-staging");
-            if !staging.is_dir() {
-                return Err("the staged update is missing".to_string());
-            }
-            copy_dir_all(&staging, &target)?;
-            let _ = fs::remove_dir_all(&staging);
-            launch(&target.join(&extra), restart_args)?;
-        }
-        "source" => {
-            // target is the git checkout; extra is the binary name to start.
-            build_source_update(&target)?;
-            launch(&target.join("target").join("release").join(&extra), restart_args)?;
-        }
-        other => return Err(format!("unknown update helper mode: {other}")),
-    }
-    cleanup_own_temp();
-    Ok(())
+fn backup_path_for(target: &Path) -> Result<PathBuf, String> {
+    let parent = target.parent().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
+    let name = target.file_name().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
+    Ok(parent.join(format!(".{}.old-{}", name.to_string_lossy(), std::process::id())))
 }
 
-fn cleanup_own_temp() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(helper_dir) = exe.parent() else {
-        return;
-    };
-    if helper_dir.file_name().and_then(|name| name.to_str()) != Some("helper") {
-        return;
-    }
-    if let Some(temp_dir) = helper_dir.parent() {
-        let _ = fs::remove_dir_all(temp_dir);
-    }
+fn staged_path_for(target: &Path) -> Result<PathBuf, String> {
+    let parent = target.parent().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
+    let name = target.file_name().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
+    Ok(parent.join(format!(".{}.new-{}", name.to_string_lossy(), std::process::id())))
 }
 
 fn launch(exe: &Path, args: &[OsString]) -> Result<(), String> {
@@ -185,41 +132,56 @@ fn launch(exe: &Path, args: &[OsString]) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        // Make sure a restarted GUI app opens its window even if the helper
-        // has no inherited console handles.
+        // Make sure a restarted GUI app opens its window even if started
+        // without inherited console handles.
         .env("RUSTBOOK_OPEN_WINDOW", "1");
     command.spawn().map_err(|error| format!("Could not restart RustBook ({}): {error}", exe.display()))?;
     Ok(())
 }
 
-fn replace_file(target: &Path, new_file: &Path) -> Result<(), String> {
-    let parent = target.parent().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
-    let name = target.file_name().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
-    let backup = parent.join(format!(".{}.old-{}", name.to_string_lossy(), std::process::id()));
+/// Write a new executable alongside `target`, rename the currently running
+/// executable out of the way, and rename the new one into place. On Windows,
+/// a running image can be renamed within its folder even though it cannot be
+/// overwritten or deleted until the process exits.
+fn replace_executable_with_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let staged = staged_path_for(target)?;
+    fs::write(&staged, bytes).map_err(|error| format!("Could not write the update: {error}"))?;
+    #[cfg(unix)]
+    if let Err(error) = set_executable(&staged) {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+
+    let backup = backup_path_for(target)?;
     let had_target = target.exists();
     if had_target {
         if backup.exists() {
             let _ = fs::remove_file(&backup);
         }
-        fs::rename(target, &backup).map_err(|error| format!("Could not replace the RustBook executable: {error}"))?;
+        if let Err(error) = fs::rename(target, &backup) {
+            let _ = fs::remove_file(&staged);
+            return Err(format!("Could not replace the RustBook executable: {error}"));
+        }
     }
-    if let Err(error) = copy_executable(new_file, target) {
+    if let Err(error) = fs::rename(&staged, target) {
+        let _ = fs::remove_file(&staged);
         if had_target {
             let _ = fs::rename(&backup, target);
         }
-        return Err(error);
+        return Err(format!("Could not replace the RustBook executable: {error}"));
     }
     if had_target {
+        // Best-effort cleanup: succeeds immediately on Unix; on Windows the
+        // renamed old image is locked until exit and deleted on next launch.
         let _ = fs::remove_file(&backup);
     }
     Ok(())
 }
 
-fn copy_executable(from: &Path, to: &Path) -> Result<(), String> {
-    fs::copy(from, to).map_err(|error| format!("Could not replace the RustBook executable: {error}"))?;
-    #[cfg(unix)]
-    set_executable(to)?;
-    Ok(())
+#[cfg(test)]
+fn replace_file(target: &Path, new_file: &Path) -> Result<(), String> {
+    let bytes = fs::read(new_file).map_err(|error| format!("Could not read the update: {error}"))?;
+    replace_executable_with_bytes(target, &bytes)
 }
 
 #[cfg(unix)]
@@ -229,66 +191,6 @@ fn set_executable(path: &Path) -> Result<(), String> {
         fs::metadata(path).map_err(|error| format!("Could not inspect the update: {error}"))?.permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(path, permissions).map_err(|error| format!("Could not make the update executable: {error}"))
-}
-
-fn spawn_update_helper(mode: &str, target: &Path, extra: &Path, restart_args: &[OsString]) -> Result<(), String> {
-    let temp_dir = update_temp_dir();
-    let helper_dir = temp_dir.join("helper");
-    fs::create_dir_all(&helper_dir).map_err(|error| format!("Could not prepare the update helper: {error}"))?;
-    let current = std::env::current_exe().map_err(|error| format!("Could not find this RustBook executable: {error}"))?;
-    let name = current.file_name().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
-    let helper = helper_dir.join(name);
-    fs::copy(&current, &helper).map_err(|error| format!("Could not copy the update helper: {error}"))?;
-    #[cfg(unix)]
-    set_executable(&helper)?;
-
-    let mut command = Command::new(&helper);
-    command
-        .arg(HELPER_FLAG)
-        .arg(mode)
-        .arg(target)
-        .arg(std::process::id().to_string())
-        .arg(extra)
-        .arg("--")
-        .args(restart_args);
-    // Inherit stdout/stderr so a console build keeps its terminal after
-    // restarting and a git checkout keeps showing the build output. GUI builds
-    // simply ignore invalid console handles.
-    command.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    command.spawn().map_err(|error| format!("Could not start the update helper: {error}"))?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn wait_for_process_exit(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
-    unsafe {
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if !handle.is_null() {
-            WaitForSingleObject(handle, INFINITE);
-            CloseHandle(handle);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn wait_for_process_exit(pid: u32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    loop {
-        // Signal 0 checks whether the process still exists without touching it.
-        let result = unsafe { kill(pid as i32, 0) };
-        if result != 0 {
-            let error = io::Error::last_os_error();
-            // EPERM means the process exists but belongs to someone else.
-            if error.raw_os_error() != Some(1) {
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 fn parse_version(text: &str) -> Option<Version> {
@@ -448,10 +350,35 @@ async fn check_source_update(root: &Path) -> Result<UpdateOutcome, String> {
         return Ok(UpdateOutcome::Continue);
     }
 
+    info("Updating RustBook from GitHub...");
+    run_tool(root, "git", &["pull", "--ff-only"])?;
     let extra = PathBuf::from(restart_binary_name());
-    let args = restart_args();
-    spawn_update_helper("source", root, &extra, &args)?;
-    info("Updating RustBook from GitHub. It will restart when the build finishes.");
+    let target_exe = root.join("target").join("release").join(&extra);
+    // On Windows, rename the running binary aside before rebuilding so Cargo
+    // can write the updated executable without hitting a sharing violation.
+    let mut moved_backup: Option<PathBuf> = None;
+    if let Ok(current) = std::env::current_exe() {
+        if current == target_exe && target_exe.exists() {
+            let backup = backup_path_for(&target_exe)?;
+            if backup.exists() {
+                let _ = fs::remove_file(&backup);
+            }
+            fs::rename(&target_exe, &backup)
+                .map_err(|error| format!("Could not move the running binary aside: {error}"))?;
+            moved_backup = Some(backup);
+        }
+    }
+    if let Err(error) = build_source_update(root) {
+        if let Some(backup) = moved_backup {
+            let _ = fs::rename(&backup, &target_exe);
+        }
+        return Err(error);
+    }
+    if let Some(backup) = moved_backup {
+        let _ = fs::remove_file(&backup);
+    }
+    launch(&target_exe, &restart_args())?;
+    info("Update ready. RustBook is restarting...");
     Ok(UpdateOutcome::Restarting)
 }
 
@@ -470,7 +397,6 @@ fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn build_source_update(root: &Path) -> Result<(), String> {
-    run_tool(root, "git", &["pull", "--ff-only"])?;
     run_tool(
         root,
         "cargo",
@@ -569,13 +495,14 @@ async fn check_release_update(root: &Path) -> Result<UpdateOutcome, String> {
         return Err(error);
     }
 
+    let staging = root.join(".rustbook-update-staging");
+    let apply_result = copy_dir_all_replacing(&staging, root);
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&temp);
+    apply_result?;
+
     let extra = PathBuf::from(restart_binary_name());
-    let args = restart_args();
-    if let Err(error) = spawn_update_helper("release", root, &extra, &args) {
-        let _ = fs::remove_dir_all(root.join(".rustbook-update-staging"));
-        let _ = fs::remove_dir_all(&temp);
-        return Err(error);
-    }
+    launch(&root.join(&extra), &restart_args())?;
     info("Update ready. RustBook is restarting...");
     Ok(UpdateOutcome::Restarting)
 }
@@ -626,23 +553,8 @@ pub async fn maybe_update_standalone() -> Result<UpdateOutcome, String> {
     let bytes = download_asset(&client, asset).await?;
 
     let exe = std::env::current_exe().map_err(|error| format!("Could not find this RustBook executable: {error}"))?;
-    let name = exe.file_name().ok_or_else(|| "Could not find this RustBook executable.".to_string())?;
-    let temp = update_temp_dir();
-    if temp.exists() {
-        let _ = fs::remove_dir_all(&temp);
-    }
-    let payload_dir = temp.join("payload");
-    fs::create_dir_all(&payload_dir).map_err(|error| format!("Could not create a temporary folder: {error}"))?;
-    let new_exe = payload_dir.join(name);
-    fs::write(&new_exe, &bytes).map_err(|error| format!("Could not save the update: {error}"))?;
-    #[cfg(unix)]
-    set_executable(&new_exe)?;
-
-    let args = restart_args();
-    if let Err(error) = spawn_update_helper("standalone", &exe, &new_exe, &args) {
-        let _ = fs::remove_dir_all(&temp);
-        return Err(error);
-    }
+    replace_executable_with_bytes(&exe, &bytes)?;
+    launch(&exe, &restart_args())?;
     info("Update ready. RustBook is restarting...");
     Ok(UpdateOutcome::Restarting)
 }
@@ -857,6 +769,42 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn copy_file_replacing(from: &Path, to: &Path) -> Result<(), String> {
+    if fs::copy(from, to).is_ok() {
+        return Ok(());
+    }
+    // If overwriting failed (for example, a running Windows executable),
+    // rename the existing file out of the way and copy the new file into place.
+    let backup = backup_path_for(to)?;
+    if backup.exists() {
+        let _ = fs::remove_file(&backup);
+    }
+    fs::rename(to, &backup).map_err(|error| format!("Could not replace {}: {error}", to.display()))?;
+    if let Err(error) = fs::copy(from, to) {
+        let _ = fs::rename(&backup, to);
+        return Err(format!("Could not copy {}: {error}", from.display()));
+    }
+    let _ = fs::remove_file(&backup);
+    Ok(())
+}
+
+fn copy_dir_all_replacing(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|error| format!("Could not create {}: {error}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|error| format!("Could not read {}: {error}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("Could not read {}: {error}", src.display()))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let kind = entry.file_type().map_err(|error| format!("Could not inspect {}: {error}", from.display()))?;
+        if kind.is_dir() {
+            copy_dir_all_replacing(&from, &to)?;
+        } else if kind.is_file() {
+            copy_file_replacing(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
 fn restart_binary_name() -> String {
     let name = std::env::current_exe()
         .ok()
@@ -965,9 +913,18 @@ mod tests {
         let leftovers: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().contains(".old-"))
+            .filter(|entry| is_update_leftover_name(&entry.file_name().to_string_lossy()))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn recognizes_update_leftover_names() {
+        assert!(is_update_leftover_name(".RustBook.exe.old-1234"));
+        assert!(is_update_leftover_name(".RustBook.exe.new-5678"));
+        assert!(!is_update_leftover_name("RustBook.exe"));
+        assert!(!is_update_leftover_name(".RustBook.exe.old-abc"));
+        assert!(!is_update_leftover_name(".env"));
     }
 
     #[test]

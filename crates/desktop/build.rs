@@ -64,8 +64,8 @@ fn embed_windows_resources() {
     resource.set("InternalName", "RustBook");
     resource.set("CompanyName", "RustBook");
     resource.set("LegalCopyright", "Copyright (c) RustBook contributors");
-    resource.set("FileVersion", version);
-    resource.set("ProductVersion", version);
+    resource.set("FileVersion", &manifest_version);
+    resource.set("ProductVersion", &manifest_version);
     if let Err(error) = resource.compile() {
         panic!("Could not embed the RustBook Windows resources: {error}");
     }
